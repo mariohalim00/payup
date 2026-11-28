@@ -58,7 +58,7 @@ func main() {
 	ctx := context.Background()
 	databaseURL := os.Getenv("DATABASE_URL")
 	if databaseURL == "" {
-		databaseURL = "postgres://payup:payup@localhost:5432/payup?sslmode=disable"
+		databaseURL = "postgres://postgres:postgres@localhost:5432/payup?sslmode=disable"
 	}
 
 	s, err := store.New(ctx, databaseURL)

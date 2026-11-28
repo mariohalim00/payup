@@ -1,0 +1,26 @@
+[tools]
+bun = "1.3.14"
+go = "1.27.4"
+
+[tasks.frontend]
+description = "Run the frontend development server"
+dir = "frontend"
+run = "bun run dev --host 0.0.0.0"
+
+[tasks.backend]
+description = "Run the backend API server"
+dir = "backend"
+env = { DATABASE_URL = "postgres://postgres:postgres@localhost:5432/payup?sslmode=disable", PORT = "5432" }
+run = "go run ./cmd/server"
+
+[tasks.install]
+description = "Install frontend dependencies"
+dir = "frontend"
+run = "bun install --frozen-lockfile"
+
+[tasks.test]
+description = "Run frontend build and backend tests"
+run = [
+  "cd frontend && bun run build",
+  "cd backend && go test ./...",
+]
