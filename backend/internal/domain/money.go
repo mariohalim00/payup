@@ -1,0 +1,74 @@
+package domain
+
+import "sort"
+
+type Share struct {
+	MemberID   string
+	MinorUnits int64
+}
+
+type Transfer struct {
+	From       string
+	To         string
+	MinorUnits int64
+}
+
+func EqualSplit(totalMinor int64, memberIDs []string) ([]Share, int64) {
+	if len(memberIDs) == 0 {
+		return nil, totalMinor
+	}
+
+	base := totalMinor / int64(len(memberIDs))
+	remainder := totalMinor % int64(len(memberIDs))
+	shares := make([]Share, len(memberIDs))
+	for i, memberID := range memberIDs {
+		amount := base
+		if int64(i) < remainder {
+			amount++
+		}
+		shares[i] = Share{MemberID: memberID, MinorUnits: amount}
+	}
+	return shares, totalMinor - base*int64(len(memberIDs)) - remainder
+}
+
+func ReimbursementPlan(balances map[string]int64) []Transfer {
+	type balance struct {
+		memberID string
+		amount   int64
+	}
+
+	creditors := make([]balance, 0)
+	debtors := make([]balance, 0)
+	for memberID, amount := range balances {
+		if amount > 0 {
+			creditors = append(creditors, balance{memberID: memberID, amount: amount})
+		} else if amount < 0 {
+			debtors = append(debtors, balance{memberID: memberID, amount: -amount})
+		}
+	}
+	sort.Slice(creditors, func(i, j int) bool { return creditors[i].amount > creditors[j].amount })
+	sort.Slice(debtors, func(i, j int) bool { return debtors[i].amount > debtors[j].amount })
+
+	plan := make([]Transfer, 0)
+	for ci, di := 0, 0; ci < len(creditors) && di < len(debtors); {
+		amount := creditors[ci].amount
+		if debtors[di].amount < amount {
+			amount = debtors[di].amount
+		}
+		plan = append(plan, Transfer{
+			From:       debtors[di].memberID,
+			To:         creditors[ci].memberID,
+			MinorUnits: amount,
+		})
+
+		creditors[ci].amount -= amount
+		debtors[di].amount -= amount
+		if creditors[ci].amount == 0 {
+			ci++
+		}
+		if debtors[di].amount == 0 {
+			di++
+		}
+	}
+	return plan
+}
