@@ -1,7 +1,14 @@
+export type Account = {
+  id: string
+  name: string
+  email: string
+}
+
 export type Member = {
   id: string
   name: string
   role?: string
+  placeholder: boolean
 }
 
 export type Group = {
@@ -9,6 +16,7 @@ export type Group = {
   name: string
   currency: string
   ownerId: string
+  currentMemberId: string
   closed: boolean
   members: Member[]
 }
@@ -18,58 +26,145 @@ export type Payer = {
   minorUnits: number
 }
 
-export type Expense = {
-  id: string
+export type ItemAllocation = {
+  description: string
+  minorUnits: number
+  memberIds: string[]
+}
+
+export type SplitMethod = "equal" | "exact" | "percentage" | "items"
+
+export type ExpenseInput = {
   description: string
   amountMinor: number
-  currency: string
   expenseDate: string
   payers: Payer[]
-  shares: Array<{ memberId: string; minorUnits: number }>
+  participantIds: string[]
+  splitMethod: SplitMethod
+  exactShares?: number[]
+  percentages?: number[]
+  items?: ItemAllocation[]
+  version?: number
+}
+
+export type Expense = ExpenseInput & {
+  id: string
+  currency: string
+  createdBy: string
+  splitData: {
+    participantIds?: string[]
+    exactShares?: number[]
+    percentages?: number[]
+    items?: ItemAllocation[]
+  }
+  version: number
+  shares: Payer[]
 }
 
 export type Transfer = {
-  From: string
-  To: string
-  MinorUnits: number
+  from: string
+  to: string
+  minorUnits: number
 }
 
+export type Settlement = {
+  id: string
+  fromMemberId: string
+  fromName: string
+  toMemberId: string
+  toName: string
+  minorUnits: number
+  currency: string
+  cancelled: boolean
+  createdAt: string
+}
+
+export type ReceiptDraft = {
+  id: string
+  fileName: string
+  ocrText: string
+  suggestedDescription: string
+  suggestedAmountMinor: number
+  items: ReceiptItemSuggestion[]
+  status: "review" | "used"
+  createdAt: string
+}
+
+export type ReceiptItemSuggestion = {
+  description: string
+  amountMinor: number
+}
+
+export type ReceiptLanguage = "en" | "ja" | "zh-Hans" | "zh-Hant"
+
 const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8080"
+export { API_URL }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers)
+  if (init?.body && !(init.body instanceof FormData)) {
+    headers.set("Content-Type", "application/json")
+  }
   const response = await fetch(`${API_URL}${path}`, {
     ...init,
-    headers: { "Content-Type": "application/json", ...init?.headers },
+    headers,
+    credentials: "include",
   })
   if (!response.ok) {
-    const body = await response.json().catch(() => ({ error: "Request failed" }))
-    throw new Error(body.error ?? "Request failed")
+    const body: unknown = await response.json().catch(() => null)
+    const message =
+      typeof body === "object" && body !== null && "error" in body && typeof body.error === "string"
+        ? body.error
+        : "Request failed"
+    throw new Error(message)
   }
-  return response.json()
+  return response.json() as Promise<T>
 }
 
 export const api = {
+  me: () => request<Account>("/api/v1/auth/me"),
+  requestMagicLink: (email: string, returnTo: string) =>
+    request<{ status: string; developmentLink?: string }>("/api/v1/auth/magic-links", {
+      method: "POST",
+      body: JSON.stringify({ email, returnTo }),
+    }),
+  verifyMagicLink: (token: string) =>
+    request<{ status: string }>("/api/v1/auth/verify", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+  logout: () => request<{ status: string }>("/api/v1/auth/logout", { method: "POST" }),
   groups: () => request<Group[]>("/api/v1/groups"),
-  createGroup: (body: {
-    name: string
-    currency: string
-    ownerName: string
-    memberNames: string[]
-  }) => request<Group>("/api/v1/groups", { method: "POST", body: JSON.stringify(body) }),
+  createGroup: (body: { name: string; currency: string; memberNames: string[] }) =>
+    request<Group>("/api/v1/groups", { method: "POST", body: JSON.stringify(body) }),
+  updateGroupCurrency: (groupId: string, currency: string) =>
+    request<{ currency: string }>(`/api/v1/groups/${groupId}/currency`, {
+      method: "PATCH",
+      body: JSON.stringify({ currency }),
+    }),
+  deleteGroup: (groupId: string) =>
+    request<{ status: string }>(`/api/v1/groups/${groupId}`, { method: "DELETE" }),
+  acceptInvite: (token: string) =>
+    request<Group>(`/api/v1/invites/${encodeURIComponent(token)}/accept`, { method: "POST" }),
+  createInvite: (groupId: string, body: { email?: string; placeholderMemberId?: string }) =>
+    request<{ inviteUrl: string }>(`/api/v1/groups/${groupId}/invites`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   expenses: (groupId: string) => request<Expense[]>(`/api/v1/groups/${groupId}/expenses`),
-  createExpense: (groupId: string, body: {
-    description: string
-    amountMinor: number
-    expenseDate: string
-    createdBy?: string
-    payers: Payer[]
-    participantIds: string[]
-  }) => request<Expense>(`/api/v1/groups/${groupId}/expenses`, {
-    method: "POST",
-    body: JSON.stringify(body),
-  }),
+  createExpense: (groupId: string, body: ExpenseInput) =>
+    request<Expense>(`/api/v1/groups/${groupId}/expenses`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateExpense: (groupId: string, expenseId: string, body: ExpenseInput) =>
+    request<Expense>(`/api/v1/groups/${groupId}/expenses/${expenseId}`, {
+      method: "PUT",
+      body: JSON.stringify(body),
+    }),
   balances: (groupId: string) => request<Record<string, number>>(`/api/v1/groups/${groupId}/balances`),
   reimbursements: (groupId: string) => request<Transfer[]>(`/api/v1/groups/${groupId}/reimbursements`),
+  settlements: (groupId: string) => request<Settlement[]>(`/api/v1/groups/${groupId}/settlements`),
   createSettlement: (groupId: string, body: {
     fromMemberId: string
     toMemberId: string
@@ -78,4 +173,19 @@ export const api = {
     method: "POST",
     body: JSON.stringify(body),
   }),
+  receiptDrafts: (groupId: string) =>
+    request<ReceiptDraft[]>(`/api/v1/groups/${groupId}/receipt-drafts`),
+  uploadReceipt: (groupId: string, file: File, language: ReceiptLanguage) => {
+    const body = new FormData()
+    body.append("receipt", file)
+    body.append("language", language)
+    return request<ReceiptDraft>(`/api/v1/groups/${groupId}/receipt-drafts`, {
+      method: "POST",
+      body,
+    })
+  },
+  markReceiptUsed: (groupId: string, draftId: string) =>
+    request<{ status: string }>(`/api/v1/groups/${groupId}/receipt-drafts/${draftId}/used`, {
+      method: "POST",
+    }),
 }

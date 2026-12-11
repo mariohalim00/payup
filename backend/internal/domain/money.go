@@ -1,16 +1,32 @@
 package domain
 
-import "sort"
+import (
+	"fmt"
+	"sort"
+
+	"golang.org/x/text/currency"
+)
+
+// CurrencyDigits returns the number of minor-unit fraction digits for an
+// ISO 4217 code, using CLDR data (the same source browsers use for Intl).
+func CurrencyDigits(code string) (int, error) {
+	unit, err := currency.ParseISO(code)
+	if err != nil {
+		return 0, fmt.Errorf("unrecognized currency %q", code)
+	}
+	scale, _ := currency.Standard.Rounding(unit)
+	return scale, nil
+}
 
 type Share struct {
-	MemberID   string
-	MinorUnits int64
+	MemberID   string `json:"memberId"`
+	MinorUnits int64  `json:"minorUnits"`
 }
 
 type Transfer struct {
-	From       string
-	To         string
-	MinorUnits int64
+	From       string `json:"from"`
+	To         string `json:"to"`
+	MinorUnits int64  `json:"minorUnits"`
 }
 
 func EqualSplit(totalMinor int64, memberIDs []string) ([]Share, int64) {

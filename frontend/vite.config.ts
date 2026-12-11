@@ -3,8 +3,10 @@ import tailwindcss from '@tailwindcss/vite'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from 'vite'
 
-// https://vite.dev/config/
 export default defineConfig({
+  server: {
+    allowedHosts: ["mariolin"]
+  },
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {

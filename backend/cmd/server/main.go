@@ -5,39 +5,69 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"log"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
+	"payup/internal/auth"
 	"payup/internal/domain"
+	"payup/internal/logging"
+	"payup/internal/migrate"
+	"payup/internal/receipt"
 	"payup/internal/store"
 )
 
 type createGroupRequest struct {
 	Name        string   `json:"name"`
 	Currency    string   `json:"currency"`
-	OwnerName   string   `json:"ownerName"`
 	MemberNames []string `json:"memberNames"`
 }
 
+type updateGroupCurrencyRequest struct {
+	Currency string `json:"currency"`
+}
+
 type createExpenseRequest struct {
-	Description    string        `json:"description"`
-	AmountMinor    int64         `json:"amountMinor"`
-	ExpenseDate    string        `json:"expenseDate"`
-	CreatedBy      string        `json:"createdBy"`
-	Payers         []store.Payer `json:"payers"`
-	ParticipantIDs []string      `json:"participantIds"`
+	Description    string                  `json:"description"`
+	AmountMinor    int64                   `json:"amountMinor"`
+	ExpenseDate    string                  `json:"expenseDate"`
+	Payers         []store.Payer           `json:"payers"`
+	ParticipantIDs []string                `json:"participantIds"`
+	SplitMethod    string                  `json:"splitMethod"`
+	ExactShares    []int64                 `json:"exactShares"`
+	Percentages    []int64                 `json:"percentages"`
+	Items          []domain.ItemAllocation `json:"items"`
+	Version        int                     `json:"version,omitempty"`
 }
 
 type createSettlementRequest struct {
 	FromMemberID string `json:"fromMemberId"`
 	ToMemberID   string `json:"toMemberId"`
 	MinorUnits   int64  `json:"minorUnits"`
+}
+
+type magicLinkRequest struct {
+	Email    string `json:"email"`
+	ReturnTo string `json:"returnTo"`
+}
+
+type verifyMagicLinkRequest struct {
+	Token string `json:"token"`
+}
+
+type createInviteRequest struct {
+	Email             string `json:"email"`
+	PlaceholderMember string `json:"placeholderMemberId"`
 }
 
 func id(prefix string) string {
@@ -55,6 +85,14 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func main() {
+	slog.SetDefault(logging.New(os.Getenv("APP_ENV"), os.Stdout))
+	if err := run(); err != nil {
+		slog.Error("server stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	ctx := context.Background()
 	databaseURL := os.Getenv("DATABASE_URL")
 	if databaseURL == "" {
@@ -63,22 +101,18 @@ func main() {
 
 	s, err := store.New(ctx, databaseURL)
 	if err != nil {
-		log.Fatal(err)
+		return fmt.Errorf("connect to database: %w", err)
 	}
 	defer s.Close()
 
-	migration, err := os.ReadFile("migrations/001_init.sql")
-	if err != nil {
-		log.Fatal(err)
-	}
-	if _, err := s.Pool.Exec(ctx, string(migration)); err != nil {
-		log.Fatal(err)
+	if err := migrate.Run(ctx, s.Pool, "migrations"); err != nil {
+		return fmt.Errorf("apply database migrations: %w", err)
 	}
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
 	r.Use(middleware.RealIP)
-	r.Use(middleware.Logger)
+	r.Use(requestLogger(slog.Default()))
 	r.Use(middleware.Recoverer)
 	allowedOrigins := strings.Fields(os.Getenv("ALLOWED_ORIGINS"))
 	if len(allowedOrigins) == 0 {
@@ -86,7 +120,7 @@ func main() {
 	}
 	r.Use(cors.Handler(cors.Options{
 		AllowedOrigins:   allowedOrigins,
-		AllowedMethods:   []string{"GET", "POST", "PATCH", "DELETE", "OPTIONS"},
+		AllowedMethods:   []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowedHeaders:   []string{"Accept", "Authorization", "Content-Type"},
 		AllowCredentials: true,
 		MaxAge:           300,
@@ -102,32 +136,205 @@ func main() {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ready"})
 	})
+	r.Get("/api/openapi.yaml", func(w http.ResponseWriter, r *http.Request) {
+		spec, err := os.ReadFile("openapi.yaml")
+		if err != nil {
+			slog.Error("could not load API specification", "error", err)
+			http.Error(w, "API specification is unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+		_, _ = w.Write(spec)
+	})
+	r.Get("/docs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PayUp API Reference</title><style>body{margin:0}scalar-api-reference{display:block;min-height:100dvh}</style><script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script></head><body><scalar-api-reference spec-url="/api/openapi.yaml"></scalar-api-reference></body></html>`)
+	})
 
-	r.Route("/api/v1", func(r chi.Router) {
-		r.Get("/groups", func(w http.ResponseWriter, r *http.Request) {
-			groups, err := s.ListGroups(r.Context())
+	r.Post("/api/v1/auth/magic-links", func(w http.ResponseWriter, r *http.Request) {
+		var request magicLinkRequest
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		email, err := auth.NormalizeEmail(request.Email)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		token, tokenHash, err := auth.NewToken()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create sign-in link"})
+			return
+		}
+		_, err = s.RequestMagicLink(r.Context(), email, tokenHash, time.Now().Add(15*time.Minute))
+		if err != nil {
+			slog.Error("could not save sign-in link", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create sign-in link"})
+			return
+		}
+		baseURL := strings.TrimRight(os.Getenv("APP_BASE_URL"), "/")
+		if baseURL == "" {
+			baseURL = "http://localhost:5173"
+		}
+		returnTo := request.ReturnTo
+		if !strings.HasPrefix(returnTo, "/") || strings.HasPrefix(returnTo, "//") || strings.ContainsAny(returnTo, "\r\n\\") {
+			returnTo = "/"
+		}
+		linkQuery := url.Values{"token": []string{token}, "next": []string{returnTo}}
+		link := baseURL + "/login?" + linkQuery.Encode()
+		if os.Getenv("APP_ENV") == "development" {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "sent", "developmentLink": link})
+			return
+		}
+		if err := auth.SendMagicLink(email, link); err != nil {
+			slog.Error("could not send sign-in link", "error", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "sign-in email is temporarily unavailable"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "sent"})
+	})
+	r.Post("/api/v1/auth/verify", func(w http.ResponseWriter, r *http.Request) {
+		var request verifyMagicLinkRequest
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Token == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid or expired sign-in link"})
+			return
+		}
+		session, sessionHash, err := auth.NewToken()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create session"})
+			return
+		}
+		_, err = s.ConsumeMagicLink(r.Context(), auth.HashToken(request.Token), sessionHash, time.Now().Add(7*24*time.Hour))
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired sign-in link"})
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name: auth.SessionCookie, Value: session, Path: "/", HttpOnly: true,
+			Secure: os.Getenv("APP_ENV") != "development", SameSite: http.SameSiteLaxMode,
+			MaxAge: 7 * 24 * 60 * 60,
+		})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "authenticated"})
+	})
+	r.Post("/api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		if cookie, err := r.Cookie(auth.SessionCookie); err == nil {
+			if err := s.RevokeSession(r.Context(), auth.HashToken(cookie.Value)); err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not end session"})
+				return
+			}
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name: auth.SessionCookie, Value: "", Path: "/", HttpOnly: true,
+			Secure: os.Getenv("APP_ENV") != "development", SameSite: http.SameSiteLaxMode,
+			MaxAge: -1,
+		})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "signed_out"})
+	})
+
+	r.Group(func(r chi.Router) {
+		r.Use(auth.RequireSession(s))
+		r.Get("/api/v1/auth/me", func(w http.ResponseWriter, r *http.Request) {
+			account, ok := auth.CurrentAccount(r.Context())
+			if !ok {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+				return
+			}
+			writeJSON(w, http.StatusOK, account)
+		})
+		r.Post("/api/v1/invites/{token}/accept", func(w http.ResponseWriter, r *http.Request) {
+			account, _ := auth.CurrentAccount(r.Context())
+			group, err := s.AcceptInvite(r.Context(), auth.HashToken(chi.URLParam(r, "token")), account, id("member"))
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, group)
+		})
+		r.Get("/api/v1/groups", func(w http.ResponseWriter, r *http.Request) {
+			account, _ := auth.CurrentAccount(r.Context())
+			groups, err := s.ListGroups(r.Context(), account.ID)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
 			}
 			writeJSON(w, http.StatusOK, groups)
 		})
-		r.Post("/groups", func(w http.ResponseWriter, r *http.Request) {
+		r.Post("/api/v1/groups", func(w http.ResponseWriter, r *http.Request) {
 			var request createGroupRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 				return
 			}
 			groupID := id("group")
-			ownerID := id("member")
-			group, err := s.CreateGroup(r.Context(), groupID, request.Name, request.Currency, ownerID, request.OwnerName, request.MemberNames)
+			account, _ := auth.CurrentAccount(r.Context())
+			group, err := s.CreateGroup(r.Context(), groupID, request.Name, request.Currency, id("member"), account.ID, account.Name, request.MemberNames)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
 			writeJSON(w, http.StatusCreated, group)
 		})
-		r.Post("/groups/{groupID}/expenses", func(w http.ResponseWriter, r *http.Request) {
+	})
+
+	r.Route("/api/v1/groups/{groupID}", func(r chi.Router) {
+		r.Use(auth.RequireSession(s))
+		r.Use(requireGroupMember(s))
+		r.Patch("/currency", func(w http.ResponseWriter, r *http.Request) {
+			var request updateGroupCurrencyRequest
+			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+				return
+			}
+			account, _ := auth.CurrentAccount(r.Context())
+			memberID, err := s.MemberIDForAccountGroup(r.Context(), chi.URLParam(r, "groupID"), account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "group member not found"})
+				return
+			}
+			code, err := s.UpdateGroupCurrency(r.Context(), chi.URLParam(r, "groupID"), memberID, request.Currency)
+			if err != nil {
+				switch {
+				case errors.Is(err, store.ErrInvalidCurrency), errors.Is(err, store.ErrCurrencyScaleMismatch):
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				case errors.Is(err, store.ErrNotGroupOwner):
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+				case errors.Is(err, store.ErrGroupNotFound):
+					writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				default:
+					slog.Error("could not update group currency", "error", err, "group_id", chi.URLParam(r, "groupID"))
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not update group currency"})
+				}
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"currency": code})
+		})
+		r.Delete("/", func(w http.ResponseWriter, r *http.Request) {
+			account, _ := auth.CurrentAccount(r.Context())
+			memberID, err := s.MemberIDForAccountGroup(r.Context(), chi.URLParam(r, "groupID"), account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "group member not found"})
+				return
+			}
+			err = s.DeleteGroup(r.Context(), chi.URLParam(r, "groupID"), memberID)
+			if err != nil {
+				switch {
+				case errors.Is(err, store.ErrNotGroupOwner):
+					writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
+				case errors.Is(err, store.ErrGroupNotFound):
+					writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+				default:
+					slog.Error("could not delete group", "error", err, "group_id", chi.URLParam(r, "groupID"))
+					writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not delete group"})
+				}
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		})
+		r.Post("/expenses", func(w http.ResponseWriter, r *http.Request) {
 			groupID := chi.URLParam(r, "groupID")
 			var request createExpenseRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -137,9 +344,19 @@ func main() {
 			if request.ExpenseDate == "" {
 				request.ExpenseDate = time.Now().Format(time.DateOnly)
 			}
+			if request.SplitMethod == "" {
+				request.SplitMethod = "equal"
+			}
+			account, _ := auth.CurrentAccount(r.Context())
+			memberID, err := s.MemberIDForAccountGroup(r.Context(), groupID, account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "group member not found"})
+				return
+			}
 			expense, err := s.CreateExpense(
 				r.Context(), id("expense"), groupID, request.Description, request.ExpenseDate,
-				request.CreatedBy, request.AmountMinor, request.Payers, request.ParticipantIDs,
+				memberID, request.AmountMinor, request.Payers, request.ParticipantIDs,
+				request.SplitMethod, request.ExactShares, request.Percentages, request.Items,
 			)
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -147,7 +364,36 @@ func main() {
 			}
 			writeJSON(w, http.StatusCreated, expense)
 		})
-		r.Get("/groups/{groupID}/expenses", func(w http.ResponseWriter, r *http.Request) {
+		r.Put("/expenses/{expenseID}", func(w http.ResponseWriter, r *http.Request) {
+			groupID := chi.URLParam(r, "groupID")
+			expenseID := chi.URLParam(r, "expenseID")
+			var request createExpenseRequest
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+				return
+			}
+			if request.SplitMethod == "" {
+				request.SplitMethod = "equal"
+			}
+			account, _ := auth.CurrentAccount(r.Context())
+			memberID, err := s.MemberIDForAccountGroup(r.Context(), groupID, account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "group member not found"})
+				return
+			}
+			expense, err := s.UpdateExpense(
+				r.Context(), expenseID, groupID, memberID, request.Version, request.Description,
+				request.ExpenseDate, request.AmountMinor, request.Payers, request.ParticipantIDs,
+				request.SplitMethod, request.ExactShares, request.Percentages, request.Items,
+			)
+			if err != nil {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, expense)
+		})
+		r.Get("/expenses", func(w http.ResponseWriter, r *http.Request) {
 			expenses, err := s.ListExpenses(r.Context(), chi.URLParam(r, "groupID"))
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -155,7 +401,7 @@ func main() {
 			}
 			writeJSON(w, http.StatusOK, expenses)
 		})
-		r.Get("/groups/{groupID}/balances", func(w http.ResponseWriter, r *http.Request) {
+		r.Get("/balances", func(w http.ResponseWriter, r *http.Request) {
 			balances, err := s.Balances(r.Context(), chi.URLParam(r, "groupID"))
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -163,7 +409,7 @@ func main() {
 			}
 			writeJSON(w, http.StatusOK, balances)
 		})
-		r.Get("/groups/{groupID}/reimbursements", func(w http.ResponseWriter, r *http.Request) {
+		r.Get("/reimbursements", func(w http.ResponseWriter, r *http.Request) {
 			balances, err := s.Balances(r.Context(), chi.URLParam(r, "groupID"))
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -172,14 +418,20 @@ func main() {
 			plan := domain.ReimbursementPlan(balances)
 			writeJSON(w, http.StatusOK, plan)
 		})
-		r.Post("/groups/{groupID}/settlements", func(w http.ResponseWriter, r *http.Request) {
+		r.Post("/settlements", func(w http.ResponseWriter, r *http.Request) {
 			var request createSettlementRequest
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 				return
 			}
-			err := s.CreateSettlement(
-				r.Context(), id("settlement"), chi.URLParam(r, "groupID"),
+			account, _ := auth.CurrentAccount(r.Context())
+			memberID, err := s.MemberIDForAccountGroup(r.Context(), chi.URLParam(r, "groupID"), account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "group member not found"})
+				return
+			}
+			err = s.CreateSettlement(
+				r.Context(), id("settlement"), chi.URLParam(r, "groupID"), memberID,
 				request.FromMemberID, request.ToMemberID, request.MinorUnits,
 			)
 			if err != nil {
@@ -188,12 +440,181 @@ func main() {
 			}
 			writeJSON(w, http.StatusCreated, map[string]string{"status": "recorded"})
 		})
+		r.Post("/invites", func(w http.ResponseWriter, r *http.Request) {
+			var request createInviteRequest
+			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+				return
+			}
+			email := ""
+			if strings.TrimSpace(request.Email) != "" {
+				var err error
+				email, err = auth.NormalizeEmail(request.Email)
+				if err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+					return
+				}
+			}
+			account, _ := auth.CurrentAccount(r.Context())
+			memberID, err := s.MemberIDForAccountGroup(r.Context(), chi.URLParam(r, "groupID"), account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "group member not found"})
+				return
+			}
+			token, tokenHash, err := auth.NewToken()
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create invitation"})
+				return
+			}
+			if err := s.CreateInvite(r.Context(), chi.URLParam(r, "groupID"), memberID, tokenHash, email, request.PlaceholderMember, time.Now().Add(7*24*time.Hour)); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			baseURL := strings.TrimRight(os.Getenv("APP_BASE_URL"), "/")
+			if baseURL == "" {
+				baseURL = "http://localhost:5173"
+			}
+			writeJSON(w, http.StatusCreated, map[string]string{"inviteUrl": baseURL + "/invite/" + url.PathEscape(token)})
+		})
+		r.Post("/receipt-drafts", func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, 8<<20+1)
+			file, header, err := r.FormFile("receipt")
+			if err != nil {
+				var sizeError *http.MaxBytesError
+				if errors.As(err, &sizeError) {
+					writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "receipt image must be 8 MB or smaller"})
+					return
+				}
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "choose a receipt image to upload"})
+				return
+			}
+			defer file.Close()
+			imageData, err := io.ReadAll(io.LimitReader(file, 8<<20+1))
+			if err != nil || len(imageData) > 8<<20 {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "receipt image must be 8 MB or smaller"})
+				return
+			}
+			groupID := chi.URLParam(r, "groupID")
+			currencyCode, err := s.CurrencyForGroup(r.Context(), groupID)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "group not found"})
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			defer cancel()
+			result, err := receipt.Extract(ctx, imageData, currencyCode, r.FormValue("language"))
+			if err != nil {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+				return
+			}
+			account, _ := auth.CurrentAccount(r.Context())
+			memberID, err := s.MemberIDForAccountGroup(r.Context(), groupID, account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "group member not found"})
+				return
+			}
+			items := make([]store.ReceiptItemSuggestion, len(result.Items))
+			for i, item := range result.Items {
+				items[i] = store.ReceiptItemSuggestion{Description: item.Description, AmountMinor: item.AmountMinor}
+			}
+			draft := store.ReceiptDraft{
+				ID: id("receipt"), FileName: filepath.Base(header.Filename), OCRText: result.Text,
+				SuggestedDescription: result.SuggestedDescription, SuggestedAmountMinor: result.SuggestedAmountMinor,
+				Items: items, Status: "review",
+			}
+			if err := s.SaveReceiptDraft(r.Context(), draft, groupID, memberID); err != nil {
+				slog.Error("could not save receipt draft", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save receipt draft"})
+				return
+			}
+			writeJSON(w, http.StatusCreated, draft)
+		})
+		r.Get("/receipt-drafts", func(w http.ResponseWriter, r *http.Request) {
+			drafts, err := s.ListReceiptDrafts(r.Context(), chi.URLParam(r, "groupID"))
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load receipt drafts"})
+				return
+			}
+			writeJSON(w, http.StatusOK, drafts)
+		})
+		r.Post("/receipt-drafts/{draftID}/used", func(w http.ResponseWriter, r *http.Request) {
+			if err := s.MarkReceiptDraftUsed(r.Context(), chi.URLParam(r, "groupID"), chi.URLParam(r, "draftID")); err != nil {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "used"})
+		})
+		r.Get("/settlements", func(w http.ResponseWriter, r *http.Request) {
+			settlements, err := s.ListSettlements(r.Context(), chi.URLParam(r, "groupID"))
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, settlements)
+		})
 	})
 
 	addr := ":" + os.Getenv("PORT")
 	if os.Getenv("PORT") == "" {
 		addr = ":8080"
 	}
-	log.Printf("PayUp API listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, r))
+	slog.Info("PayUp API listening", "address", addr)
+	if err := http.ListenAndServe(addr, r); err != nil {
+		return fmt.Errorf("serve API: %w", err)
+	}
+	return nil
+}
+
+func requestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			started := time.Now()
+			wrapped := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+			next.ServeHTTP(wrapped, r)
+
+			status := wrapped.Status()
+			if status == 0 {
+				status = http.StatusOK
+			}
+			attrs := []any{
+				"request_id", middleware.GetReqID(r.Context()),
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", status,
+				"bytes", wrapped.BytesWritten(),
+				"duration_ms", float64(time.Since(started).Microseconds()) / 1000,
+			}
+			switch {
+			case status >= http.StatusInternalServerError:
+				logger.Error("http request", attrs...)
+			case status >= http.StatusBadRequest:
+				logger.Warn("http request", attrs...)
+			default:
+				logger.Info("http request", attrs...)
+			}
+		})
+	}
+}
+
+func requireGroupMember(s *store.Store) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			account, ok := auth.CurrentAccount(r.Context())
+			if !ok {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+				return
+			}
+			member, err := s.IsGroupMember(r.Context(), chi.URLParam(r, "groupID"), account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not verify group access"})
+				return
+			}
+			if !member {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "group not found"})
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
 }

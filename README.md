@@ -12,14 +12,18 @@ Open `http://localhost:8081`.
 
 ## Development
 
+With PostgreSQL available at `localhost:5432`, install the pinned tools and run each task in its own terminal:
+
 ```bash
-cd backend
-go test ./...
-go run ./cmd/server
+mise install
+mise run migrate
+mise run backend
 ```
 
 ```bash
-cd frontend
-bun install
-bun run dev
+mise run frontend
 ```
+
+The backend runs with Air hot reload. The frontend is available at `http://localhost:5173` and the API at `http://localhost:8080`. Run `mise run test` for the frontend build and backend tests.
+
+The mise tasks use `postgres:postgres@localhost:5432/payup`; Docker Compose publishes its separate PostgreSQL service on `localhost:5433` by default.

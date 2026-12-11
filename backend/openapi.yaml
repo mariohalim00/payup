@@ -1,0 +1,338 @@
+openapi: 3.1.0
+info:
+  title: PayUp API
+  version: 1.0.0
+  description: API for shared expense groups, expense splits, settlements, invitations, and receipt drafts.
+servers:
+  - url: http://localhost:8080
+    description: Local development
+security:
+  - sessionCookie: []
+paths:
+  /api/v1/auth/magic-links:
+    post:
+      operationId: requestMagicLink
+      security: []
+      summary: Request a one-time email sign-in link
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+                returnTo: { type: string, description: Internal relative path to open after sign-in }
+      responses:
+        "200": { description: Link sent; development returns developmentLink }
+        "400": { description: Invalid email }
+  /api/v1/auth/verify:
+    post:
+      operationId: verifyMagicLink
+      security: []
+      summary: Exchange a one-use link token for a session cookie
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        "200": { description: Authenticated; sets HttpOnly session cookie }
+        "401": { description: Expired or invalid token }
+  /api/v1/auth/me:
+    get:
+      operationId: currentAccount
+      summary: Get the signed-in account
+      responses:
+        "200":
+          description: Account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Account"
+        "401": { description: Authentication required }
+  /api/v1/auth/logout:
+    post:
+      operationId: logout
+      summary: Revoke the current session
+      responses:
+        "200": { description: Signed out }
+  /api/v1/groups:
+    get:
+      operationId: listGroups
+      summary: List groups the account belongs to
+      responses:
+        "200":
+          description: Group list
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Group" }
+    post:
+      operationId: createGroup
+      summary: Create a group and its placeholder members
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, currency]
+              properties:
+                name: { type: string }
+                currency: { type: string, minLength: 3, maxLength: 3 }
+                memberNames: { type: array, items: { type: string } }
+      responses:
+        "201": { description: Created group }
+  /api/v1/groups/{groupID}/currency:
+    parameters:
+      - $ref: "#/components/parameters/groupID"
+    patch:
+      operationId: updateGroupCurrency
+      summary: Change the group currency and relabel recorded transactions
+      description: Requires group ownership. Existing numeric amounts are not converted, so the new currency must have the same number of decimal places as the current one (e.g. USD to EUR, not USD to JPY); expenses and settlements receive the new currency code.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [currency]
+              properties:
+                currency: { type: string, minLength: 3, maxLength: 3 }
+      responses:
+        "200": { description: Currency updated }
+        "400": { description: Invalid ISO 4217 currency code, or its decimal places differ from the current group currency }
+        "403": { description: Group owner required }
+  /api/v1/groups/{groupID}:
+    parameters:
+      - $ref: "#/components/parameters/groupID"
+    delete:
+      operationId: deleteGroup
+      summary: Permanently delete a group and its related data
+      description: Requires group ownership.
+      responses:
+        "200": { description: Group deleted }
+        "403": { description: Group owner required }
+  /api/v1/groups/{groupID}/expenses:
+    parameters:
+      - $ref: "#/components/parameters/groupID"
+    get:
+      operationId: listExpenses
+      summary: List expenses with payer and share allocations
+      responses:
+        "200": { description: Expense list }
+    post:
+      operationId: createExpense
+      summary: Create an expense with equal, exact, percentage, or item-based splits
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ExpenseInput" }
+      responses:
+        "201": { description: Expense created }
+        "400": { description: Invalid amount, split, or members }
+  /api/v1/groups/{groupID}/expenses/{expenseID}:
+    parameters:
+      - $ref: "#/components/parameters/groupID"
+      - name: expenseID
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      operationId: updateExpense
+      summary: Edit an expense using optimistic version checking
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: "#/components/schemas/ExpenseInput"
+                - type: object
+                  required: [version]
+                  properties:
+                    version: { type: integer, minimum: 1 }
+      responses:
+        "200": { description: Updated expense }
+        "409": { description: Version conflict or edit not allowed }
+  /api/v1/groups/{groupID}/balances:
+    parameters:
+      - $ref: "#/components/parameters/groupID"
+    get:
+      operationId: getBalances
+      summary: Get each member's current balance in minor units
+      responses:
+        "200": { description: Member ID to balance map }
+  /api/v1/groups/{groupID}/reimbursements:
+    parameters:
+      - $ref: "#/components/parameters/groupID"
+    get:
+      operationId: getReimbursementPlan
+      summary: Compute suggested transfers without recording them
+      responses:
+        "200": { description: Suggested transfers }
+  /api/v1/groups/{groupID}/settlements:
+    parameters:
+      - $ref: "#/components/parameters/groupID"
+    get:
+      operationId: listSettlements
+      summary: List recorded settlement history
+      responses:
+        "200": { description: Settlement history }
+    post:
+      operationId: recordSettlement
+      summary: Record a completed transfer between group members
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fromMemberId, toMemberId, minorUnits]
+              properties:
+                fromMemberId: { type: string }
+                toMemberId: { type: string }
+                minorUnits: { type: integer, minimum: 1 }
+      responses:
+        "201": { description: Settlement recorded }
+  /api/v1/groups/{groupID}/invites:
+    parameters:
+      - $ref: "#/components/parameters/groupID"
+    post:
+      operationId: createInvite
+      summary: Create a seven-day group invitation link
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email }
+                placeholderMemberId: { type: string }
+      responses:
+        "201": { description: Invitation link }
+  /api/v1/invites/{token}/accept:
+    post:
+      operationId: acceptInvite
+      summary: Accept a group invitation for the signed-in account
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: Joined group }
+        "400": { description: Invalid, expired, claimed, or email-mismatched invitation }
+  /api/v1/groups/{groupID}/receipt-drafts:
+    parameters:
+      - $ref: "#/components/parameters/groupID"
+    get:
+      operationId: listReceiptDrafts
+      summary: List receipt OCR drafts pending review
+      responses:
+        "200": { description: Receipt draft list }
+    post:
+      operationId: createReceiptDraft
+      summary: OCR an image and save a reviewable receipt draft
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [receipt]
+              properties:
+                receipt: { type: string, format: binary }
+                language:
+                  type: string
+                  enum: [en, ja, zh-Hans, zh-Hant]
+                  description: Tesseract recognition language; English is the default.
+      responses:
+        "201": { description: OCR draft with suggested total and reviewable item suggestions }
+        "413": { description: Image exceeds 8 MB }
+        "422": { description: Unsupported image or OCR failed }
+  /api/v1/groups/{groupID}/receipt-drafts/{draftID}/used:
+    parameters:
+      - $ref: "#/components/parameters/groupID"
+      - name: draftID
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      operationId: markReceiptDraftUsed
+      summary: Mark a reviewed receipt draft as used for an expense
+      responses:
+        "200": { description: Draft marked used }
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: payup_session
+  parameters:
+    groupID:
+      name: groupID
+      in: path
+      required: true
+      schema: { type: string }
+  schemas:
+    Account:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        email: { type: string, format: email }
+    Group:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        currency: { type: string }
+        ownerId: { type: string }
+        currentMemberId: { type: string }
+        members: { type: array, items: { type: object } }
+    ReceiptItemSuggestion:
+      type: object
+      properties:
+        description: { type: string }
+        amountMinor: { type: integer, minimum: 1 }
+    ReceiptDraft:
+      type: object
+      properties:
+        id: { type: string }
+        fileName: { type: string }
+        ocrText: { type: string }
+        suggestedDescription: { type: string }
+        suggestedAmountMinor: { type: integer, minimum: 0 }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/ReceiptItemSuggestion" }
+        status: { type: string, enum: [review, used] }
+    ExpenseInput:
+      type: object
+      required: [description, amountMinor, payers, participantIds]
+      properties:
+        description: { type: string }
+        amountMinor: { type: integer, minimum: 1 }
+        expenseDate: { type: string, format: date }
+        payers: { type: array, items: { type: object } }
+        participantIds: { type: array, items: { type: string } }
+        splitMethod: { type: string, enum: [equal, exact, percentage, items] }
+        exactShares: { type: array, items: { type: integer, minimum: 0 } }
+        percentages: { type: array, items: { type: integer, minimum: 0, maximum: 10000 } }
+        items:
+          type: array
+          items:
+            type: object
+            required: [minorUnits, memberIds]
+            properties:
+              minorUnits: { type: integer, minimum: 0 }
+              memberIds: { type: array, items: { type: string } }
