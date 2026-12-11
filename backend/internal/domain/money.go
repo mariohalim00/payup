@@ -7,9 +7,16 @@ import (
 	"golang.org/x/text/currency"
 )
 
+// newerCurrencies are active ISO 4217 codes that the bundled CLDR data in
+// golang.org/x/text predates, with their minor-unit digits.
+var newerCurrencies = map[string]int{"MRU": 2, "SLE": 2, "VES": 2, "XCG": 2, "ZWG": 2}
+
 // CurrencyDigits returns the number of minor-unit fraction digits for an
 // ISO 4217 code, using CLDR data (the same source browsers use for Intl).
 func CurrencyDigits(code string) (int, error) {
+	if digits, ok := newerCurrencies[code]; ok {
+		return digits, nil
+	}
 	unit, err := currency.ParseISO(code)
 	if err != nil {
 		return 0, fmt.Errorf("unrecognized currency %q", code)

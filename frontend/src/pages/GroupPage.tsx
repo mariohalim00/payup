@@ -1,8 +1,9 @@
 import { useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
-import { ArrowLeft, Copy, Plus, ReceiptText, Scale, Share2, Users } from "lucide-react"
-import { api, type Expense, type ExpenseInput, type Group, type ItemAllocation, type ReceiptDraft, type ReceiptLanguage, type SplitMethod } from "../api"
+import { ArrowLeft, Copy, Plus, ReceiptText, Scale, Share2, Trash2, Users } from "lucide-react"
+import { api, type Expense, type ExpenseInput, type Group, type ItemAllocation, type ReceiptDraft, type SplitMethod } from "../api"
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -40,10 +41,6 @@ function isSplitMethod(value: string): value is SplitMethod {
   return value === "equal" || value === "exact" || value === "percentage" || value === "items"
 }
 
-function isReceiptLanguage(value: string): value is ReceiptLanguage {
-  return value === "en" || value === "ja" || value === "zh-Hans" || value === "zh-Hant"
-}
-
 const today = new Date().toISOString().slice(0, 10)
 
 export default function GroupPage() {
@@ -72,7 +69,7 @@ export default function GroupPage() {
   const [items, setItems] = useState<ExpenseItemDraft[]>([])
   const [receiptDraftId, setReceiptDraftId] = useState("")
   const [receiptMessage, setReceiptMessage] = useState("")
-  const [receiptLanguage, setReceiptLanguage] = useState<ReceiptLanguage>("en")
+  const [draftToDelete, setDraftToDelete] = useState<ReceiptDraft | null>(null)
   const [error, setError] = useState("")
   const [inviteOpen, setInviteOpen] = useState(false)
   const [inviteEmail, setInviteEmail] = useState("")
@@ -136,11 +133,18 @@ export default function GroupPage() {
   })
 
   const uploadReceipt = useMutation({
-    mutationFn: ({ file, language }: { file: File; language: ReceiptLanguage }) =>
-      api.uploadReceipt(groupId, file, language),
+    mutationFn: (file: File) => api.uploadReceipt(groupId, file),
     onSuccess: async (draft) => {
       await queryClient.invalidateQueries({ queryKey: ["receipt-drafts", groupId] })
       openReceiptDraft(draft)
+    },
+  })
+
+  const deleteDraft = useMutation({
+    mutationFn: (draftId: string) => api.deleteReceiptDraft(groupId, draftId),
+    onSuccess: async () => {
+      setDraftToDelete(null)
+      await queryClient.invalidateQueries({ queryKey: ["receipt-drafts", groupId] })
     },
   })
 
@@ -326,26 +330,9 @@ export default function GroupPage() {
           <Card>
             <CardHeader>
               <CardTitle>Scan a receipt</CardTitle>
-              <CardDescription>OCR creates a draft only. Review the description and total before recording it.</CardDescription>
+              <CardDescription>Reading a receipt can take up to a minute or two. It creates a draft only; review the items and total before recording it.</CardDescription>
             </CardHeader>
             <CardContent className="flex flex-col gap-2 sm:flex-row sm:items-end">
-              <Field className="sm:max-w-xs">
-                <FieldLabel htmlFor="receipt-language">Receipt language</FieldLabel>
-                <select
-                  id="receipt-language"
-                  name="language"
-                  value={receiptLanguage}
-                  onChange={(event) => {
-                    if (isReceiptLanguage(event.target.value)) setReceiptLanguage(event.target.value)
-                  }}
-                  className="min-h-11 w-full rounded-lg border border-input bg-background px-3"
-                >
-                  <option value="en">English</option>
-                  <option value="ja">Japanese</option>
-                  <option value="zh-Hans">Chinese (Simplified)</option>
-                  <option value="zh-Hant">Chinese (Traditional)</option>
-                </select>
-              </Field>
               <Field className="max-w-md">
                 <FieldLabel htmlFor="receipt-upload">Receipt image (JPEG or PNG)</FieldLabel>
                 <Input
@@ -355,13 +342,13 @@ export default function GroupPage() {
                   accept="image/jpeg,image/png"
                   onChange={(event) => {
                     const file = event.target.files?.[0]
-                    if (file) uploadReceipt.mutate({ file, language: receiptLanguage })
+                    if (file) uploadReceipt.mutate(file)
                     event.target.value = ""
                   }}
                   disabled={uploadReceipt.isPending}
                 />
               </Field>
-              {uploadReceipt.isPending && <p role="status" className="text-sm text-muted-foreground">Reading receipt…</p>}
+              {uploadReceipt.isPending && <p role="status" className="text-sm text-muted-foreground">Reading receipt… this can take a minute, please keep this page open.</p>}
               {uploadReceipt.error && <p role="alert" className="text-sm text-destructive">{uploadReceipt.error.message}</p>}
             </CardContent>
           </Card>
@@ -417,13 +404,52 @@ export default function GroupPage() {
                       {draft.suggestedAmountMinor > 0 && ` · Suggested ${money(draft.suggestedAmountMinor, group.currency)}`}
                     </p>
                   </div>
-                  {draft.status === "review" ? (
-                    <Button variant="outline" className="min-h-11" onClick={() => openReceiptDraft(draft)}>Review draft</Button>
-                  ) : <Badge variant="outline">Used</Badge>}
+                  {draft.engine === "tesseract" && draft.status === "review" && (
+                    <p className="w-full text-sm text-muted-foreground">Basic scan used. Check the items and amounts carefully.</p>
+                  )}
+                  <div className="flex items-center gap-2">
+                    {draft.status === "review" ? (
+                      <Button variant="outline" className="min-h-11" onClick={() => openReceiptDraft(draft)}>Review draft</Button>
+                    ) : <Badge variant="outline">Used</Badge>}
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="min-h-11 min-w-11"
+                      aria-label={`Delete receipt draft ${draft.fileName}`}
+                      onClick={() => {
+                        deleteDraft.reset()
+                        setDraftToDelete(draft)
+                      }}
+                    >
+                      <Trash2 />
+                    </Button>
+                  </div>
                 </CardContent>
               </Card>
             ))}
           </section>
+
+          <AlertDialog open={draftToDelete !== null} onOpenChange={(open) => { if (!open) setDraftToDelete(null) }}>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Delete this receipt draft?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  {draftToDelete?.fileName} and its suggested items will be removed for everyone in the group. Expenses already recorded from it are not affected.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              {deleteDraft.error && <p role="alert" className="text-sm text-destructive">{deleteDraft.error.message}</p>}
+              <AlertDialogFooter>
+                <AlertDialogCancel disabled={deleteDraft.isPending}>Cancel</AlertDialogCancel>
+                <AlertDialogAction
+                  variant="destructive"
+                  disabled={deleteDraft.isPending}
+                  onClick={() => draftToDelete && deleteDraft.mutate(draftToDelete.id)}
+                >
+                  {deleteDraft.isPending ? "Deleting…" : "Delete draft"}
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
         </TabsContent>
 
         <TabsContent value="balances" className="mt-5">

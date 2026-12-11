@@ -279,6 +279,7 @@ func run() error {
 		})
 	})
 
+	receiptScanner := &receipt.Extractor{OllamaURL: os.Getenv("OLLAMA_URL"), Model: os.Getenv("OLLAMA_MODEL")}
 	r.Route("/api/v1/groups/{groupID}", func(r chi.Router) {
 		r.Use(auth.RequireSession(s))
 		r.Use(requireGroupMember(s))
@@ -501,9 +502,10 @@ func run() error {
 				writeJSON(w, http.StatusNotFound, map[string]string{"error": "group not found"})
 				return
 			}
-			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			// Covers the VLM attempt (up to 2 minutes) plus the Tesseract fallback.
+			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 			defer cancel()
-			result, err := receipt.Extract(ctx, imageData, currencyCode, r.FormValue("language"))
+			result, err := receiptScanner.Extract(ctx, imageData, currencyCode)
 			if err != nil {
 				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 				return
@@ -520,6 +522,7 @@ func run() error {
 			}
 			draft := store.ReceiptDraft{
 				ID: id("receipt"), FileName: filepath.Base(header.Filename), OCRText: result.Text,
+				Engine: result.Engine, DetectedCurrency: result.DetectedCurrency,
 				SuggestedDescription: result.SuggestedDescription, SuggestedAmountMinor: result.SuggestedAmountMinor,
 				Items: items, Status: "review",
 			}
@@ -537,6 +540,24 @@ func run() error {
 				return
 			}
 			writeJSON(w, http.StatusOK, drafts)
+		})
+		r.Delete("/receipt-drafts/{draftID}", func(w http.ResponseWriter, r *http.Request) {
+			filePath, err := s.DeleteReceiptDraft(r.Context(), chi.URLParam(r, "groupID"), chi.URLParam(r, "draftID"))
+			if errors.Is(err, store.ErrNotFound) {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "receipt draft not found"})
+				return
+			}
+			if err != nil {
+				slog.Error("could not delete receipt draft", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not delete receipt draft"})
+				return
+			}
+			if filePath != "" {
+				if err := os.Remove(filePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					slog.Error("could not remove receipt image", "path", filePath, "error", err)
+				}
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 		})
 		r.Post("/receipt-drafts/{draftID}/used", func(w http.ResponseWriter, r *http.Request) {
 			if err := s.MarkReceiptDraftUsed(r.Context(), chi.URLParam(r, "groupID"), chi.URLParam(r, "draftID")); err != nil {

@@ -86,6 +86,9 @@ export type ReceiptDraft = {
   suggestedDescription: string
   suggestedAmountMinor: number
   items: ReceiptItemSuggestion[]
+  /** "vlm" = AI scan, "tesseract" = basic fallback scan, "" = older drafts. */
+  engine: "vlm" | "tesseract" | ""
+  detectedCurrency?: string
   status: "review" | "used"
   createdAt: string
 }
@@ -94,8 +97,6 @@ export type ReceiptItemSuggestion = {
   description: string
   amountMinor: number
 }
-
-export type ReceiptLanguage = "en" | "ja" | "zh-Hans" | "zh-Hant"
 
 const API_URL = import.meta.env.VITE_API_URL ?? "http://localhost:8080"
 export { API_URL }
@@ -175,15 +176,18 @@ export const api = {
   }),
   receiptDrafts: (groupId: string) =>
     request<ReceiptDraft[]>(`/api/v1/groups/${groupId}/receipt-drafts`),
-  uploadReceipt: (groupId: string, file: File, language: ReceiptLanguage) => {
+  uploadReceipt: (groupId: string, file: File) => {
     const body = new FormData()
     body.append("receipt", file)
-    body.append("language", language)
     return request<ReceiptDraft>(`/api/v1/groups/${groupId}/receipt-drafts`, {
       method: "POST",
       body,
     })
   },
+  deleteReceiptDraft: (groupId: string, draftId: string) =>
+    request<{ status: string }>(`/api/v1/groups/${groupId}/receipt-drafts/${draftId}`, {
+      method: "DELETE",
+    }),
   markReceiptUsed: (groupId: string, draftId: string) =>
     request<{ status: string }>(`/api/v1/groups/${groupId}/receipt-drafts/${draftId}/used`, {
       method: "POST",

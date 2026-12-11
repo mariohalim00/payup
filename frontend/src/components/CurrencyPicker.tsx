@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { CURRENCY_CODES } from "@/lib/currencies"
 import {
   Combobox,
   ComboboxContent,
@@ -9,8 +10,7 @@ import {
 } from "@/components/ui/combobox"
 
 const currencyNames = new Intl.DisplayNames(undefined, { type: "currency" })
-const currencies = Intl.supportedValuesOf("currency")
-  .filter((code) => code !== "XXX")
+const currencies = CURRENCY_CODES
   .map((code) => ({ code, label: `${currencyNames.of(code) ?? code} (${code})` }))
   .sort((left, right) => left.label.localeCompare(right.label))
 

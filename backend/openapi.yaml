@@ -236,12 +236,17 @@ paths:
       - $ref: "#/components/parameters/groupID"
     get:
       operationId: listReceiptDrafts
-      summary: List receipt OCR drafts pending review
+      summary: List receipt drafts
       responses:
         "200": { description: Receipt draft list }
     post:
       operationId: createReceiptDraft
-      summary: OCR an image and save a reviewable receipt draft
+      summary: Scan a receipt image and save a reviewable draft
+      description: >-
+        Reads the receipt with a self-hosted vision-language model (Ollama, see
+        OLLAMA_URL / OLLAMA_MODEL) in any language, falling back to Tesseract OCR
+        when the model is unavailable or returns unusable output. Amounts are in
+        minor units of the group currency; no language needs to be supplied.
       requestBody:
         required: true
         content:
@@ -251,14 +256,27 @@ paths:
               required: [receipt]
               properties:
                 receipt: { type: string, format: binary }
-                language:
-                  type: string
-                  enum: [en, ja, zh-Hans, zh-Hant]
-                  description: Tesseract recognition language; English is the default.
       responses:
-        "201": { description: OCR draft with suggested total and reviewable item suggestions }
+        "201":
+          description: Draft with suggested total and reviewable item suggestions
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReceiptDraft" }
         "413": { description: Image exceeds 8 MB }
-        "422": { description: Unsupported image or OCR failed }
+        "422": { description: Unsupported image or scan failed }
+  /api/v1/groups/{groupID}/receipt-drafts/{draftID}:
+    parameters:
+      - $ref: "#/components/parameters/groupID"
+      - name: draftID
+        in: path
+        required: true
+        schema: { type: string }
+    delete:
+      operationId: deleteReceiptDraft
+      summary: Delete a receipt draft (any active group member)
+      responses:
+        "200": { description: Draft deleted }
+        "404": { description: Draft not found in this group }
   /api/v1/groups/{groupID}/receipt-drafts/{draftID}/used:
     parameters:
       - $ref: "#/components/parameters/groupID"
@@ -309,7 +327,14 @@ components:
       properties:
         id: { type: string }
         fileName: { type: string }
-        ocrText: { type: string }
+        ocrText: { type: string, description: Raw OCR text, or the model's structured output for engine vlm }
+        engine:
+          type: string
+          enum: [vlm, tesseract, ""]
+          description: Scan engine used; tesseract means the basic fallback scan, so items need extra care.
+        detectedCurrency:
+          type: string
+          description: ISO code the model read from the receipt (hint only, never converted); only on the create response.
         suggestedDescription: { type: string }
         suggestedAmountMinor: { type: integer, minimum: 0 }
         items:

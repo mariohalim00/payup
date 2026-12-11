@@ -10,12 +10,12 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"golang.org/x/text/currency"
 	"payup/internal/domain"
 )
 
 var (
 	ErrGroupNotFound   = errors.New("group not found")
+	ErrNotFound        = errors.New("not found")
 	ErrInvalidCurrency = errors.New("currency must be a recognized ISO 4217 currency code")
 	ErrNotGroupOwner   = errors.New("only the group owner may perform this action")
 
@@ -94,6 +94,8 @@ type ReceiptDraft struct {
 	SuggestedDescription string                  `json:"suggestedDescription"`
 	SuggestedAmountMinor int64                   `json:"suggestedAmountMinor"`
 	Items                []ReceiptItemSuggestion `json:"items"`
+	Engine               string                  `json:"engine"`
+	DetectedCurrency     string                  `json:"detectedCurrency,omitempty"`
 	Status               string                  `json:"status"`
 	CreatedAt            string                  `json:"createdAt"`
 }
@@ -169,7 +171,7 @@ func (s *Store) CreateGroup(ctx context.Context, id, name, currency, ownerID, ow
 
 func normalizeCurrency(value string) (string, error) {
 	code := strings.ToUpper(strings.TrimSpace(value))
-	if _, err := currency.ParseISO(code); err != nil || code == "XXX" {
+	if _, err := domain.CurrencyDigits(code); err != nil || code == "XXX" {
 		return "", ErrInvalidCurrency
 	}
 	return code, nil
@@ -467,15 +469,15 @@ func (s *Store) SaveReceiptDraft(ctx context.Context, draft ReceiptDraft, groupI
 		return err
 	}
 	_, err = s.Pool.Exec(ctx, `
-		INSERT INTO receipt_drafts(id,group_id,uploaded_by,file_name,ocr_text,items,suggested_description,suggested_amount_minor)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-	`, draft.ID, groupID, uploadedBy, draft.FileName, draft.OCRText, items, draft.SuggestedDescription, draft.SuggestedAmountMinor)
+		INSERT INTO receipt_drafts(id,group_id,uploaded_by,file_name,ocr_text,items,suggested_description,suggested_amount_minor,engine)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+	`, draft.ID, groupID, uploadedBy, draft.FileName, draft.OCRText, items, draft.SuggestedDescription, draft.SuggestedAmountMinor, draft.Engine)
 	return err
 }
 
 func (s *Store) ListReceiptDrafts(ctx context.Context, groupID string) ([]ReceiptDraft, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT id,file_name,ocr_text,items,suggested_description,suggested_amount_minor,status,created_at
+		SELECT id,file_name,ocr_text,items,suggested_description,suggested_amount_minor,status,created_at,engine
 		FROM receipt_drafts WHERE group_id=$1 ORDER BY created_at DESC
 	`, groupID)
 	if err != nil {
@@ -488,7 +490,7 @@ func (s *Store) ListReceiptDrafts(ctx context.Context, groupID string) ([]Receip
 		var createdAt time.Time
 		var items []byte
 		if err := rows.Scan(&draft.ID, &draft.FileName, &draft.OCRText, &items, &draft.SuggestedDescription,
-			&draft.SuggestedAmountMinor, &draft.Status, &createdAt); err != nil {
+			&draft.SuggestedAmountMinor, &draft.Status, &createdAt, &draft.Engine); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(items, &draft.Items); err != nil {
@@ -515,6 +517,20 @@ func (s *Store) MarkReceiptDraftUsed(ctx context.Context, groupID, draftID strin
 		return fmt.Errorf("receipt draft was not found or has already been used")
 	}
 	return nil
+}
+
+// DeleteReceiptDraft removes a draft scoped to its group and returns the stored
+// image path (empty when none was stored). It returns ErrNotFound for unknown
+// or cross-group IDs.
+func (s *Store) DeleteReceiptDraft(ctx context.Context, groupID, draftID string) (string, error) {
+	var filePath string
+	err := s.Pool.QueryRow(ctx, `
+		DELETE FROM receipt_drafts WHERE id=$1 AND group_id=$2 RETURNING file_path
+	`, draftID, groupID).Scan(&filePath)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return filePath, err
 }
 
 func (s *Store) membersForGroup(ctx context.Context, groupID string) ([]Member, error) {
