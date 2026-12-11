@@ -41,3 +41,15 @@ func TestReimbursementPlanOffsetsBalances(t *testing.T) {
 		}
 	}
 }
+
+func TestCurrencyDigits(t *testing.T) {
+	for code, want := range map[string]int{"JPY": 0, "USD": 2, "KWD": 3, "EUR": 2} {
+		got, err := CurrencyDigits(code)
+		if err != nil || got != want {
+			t.Errorf("CurrencyDigits(%s) = %d, %v; want %d", code, got, err, want)
+		}
+	}
+	if _, err := CurrencyDigits("ZZZZ"); err == nil {
+		t.Error("expected error for invalid code")
+	}
+}

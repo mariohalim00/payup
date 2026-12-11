@@ -1,6 +1,7 @@
 [tools]
 bun = "1.3.14"
 go = "1.27.4"
+"go:github.com/air-verse/air" = "1.67.4"
 
 [tasks.frontend]
 description = "Run the frontend development server"
@@ -8,10 +9,16 @@ dir = "frontend"
 run = "bun run dev --host 0.0.0.0"
 
 [tasks.backend]
-description = "Run the backend API server"
+description = "Run the backend API server with Air hot reload"
 dir = "backend"
-env = { DATABASE_URL = "postgres://postgres:postgres@localhost:5432/payup?sslmode=disable", PORT = "5432" }
-run = "go run ./cmd/server"
+env = { DATABASE_URL = "postgres://postgres:postgres@localhost:5432/payup?sslmode=disable", PORT = "8080", APP_ENV = "development", APP_BASE_URL = "http://localhost:5173" }
+run = "air"
+
+[tasks.migrate]
+description = "Apply local database migrations"
+dir = "backend"
+env = { DATABASE_URL = "postgres://postgres:postgres@localhost:5432/payup?sslmode=disable", APP_ENV = "development" }
+run = "./scripts/migrate.sh"
 
 [tasks.install]
 description = "Install frontend dependencies"

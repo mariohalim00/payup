@@ -2,11 +2,24 @@ package store
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"payup/internal/domain"
+)
+
+var (
+	ErrGroupNotFound   = errors.New("group not found")
+	ErrNotFound        = errors.New("not found")
+	ErrInvalidCurrency = errors.New("currency must be a recognized ISO 4217 currency code")
+	ErrNotGroupOwner   = errors.New("only the group owner may perform this action")
+
+	ErrCurrencyScaleMismatch = errors.New("currency must have the same number of decimal places as the current group currency")
 )
 
 type Store struct {
@@ -14,18 +27,26 @@ type Store struct {
 }
 
 type Member struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Role string `json:"role,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Role        string `json:"role,omitempty"`
+	Placeholder bool   `json:"placeholder"`
+}
+
+type Account struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	Email string `json:"email"`
 }
 
 type Group struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Currency string   `json:"currency"`
-	OwnerID  string   `json:"ownerId"`
-	Closed   bool     `json:"closed"`
-	Members  []Member `json:"members"`
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	Currency        string   `json:"currency"`
+	OwnerID         string   `json:"ownerId"`
+	CurrentMemberID string   `json:"currentMemberId,omitempty"`
+	Closed          bool     `json:"closed"`
+	Members         []Member `json:"members"`
 }
 
 type Payer struct {
@@ -34,19 +55,57 @@ type Payer struct {
 }
 
 type Expense struct {
-	ID          string  `json:"id"`
-	Description string  `json:"description"`
-	AmountMinor int64   `json:"amountMinor"`
-	Currency    string  `json:"currency"`
-	ExpenseDate string  `json:"expenseDate"`
-	Payers      []Payer `json:"payers"`
-	Shares      []Share `json:"shares"`
+	ID          string    `json:"id"`
+	Description string    `json:"description"`
+	AmountMinor int64     `json:"amountMinor"`
+	Currency    string    `json:"currency"`
+	ExpenseDate string    `json:"expenseDate"`
+	CreatedBy   string    `json:"createdBy"`
+	SplitMethod string    `json:"splitMethod"`
+	SplitData   SplitData `json:"splitData"`
+	Version     int       `json:"version"`
+	Payers      []Payer   `json:"payers"`
+	Shares      []Share   `json:"shares"`
 }
 
-type Share struct {
-	MemberID   string `json:"memberId"`
-	MinorUnits int64  `json:"minorUnits"`
+type SplitData struct {
+	ParticipantIDs []string                `json:"participantIds,omitempty"`
+	ExactShares    []int64                 `json:"exactShares,omitempty"`
+	Percentages    []int64                 `json:"percentages,omitempty"`
+	Items          []domain.ItemAllocation `json:"items,omitempty"`
 }
+
+type Settlement struct {
+	ID           string `json:"id"`
+	FromMemberID string `json:"fromMemberId"`
+	FromName     string `json:"fromName"`
+	ToMemberID   string `json:"toMemberId"`
+	ToName       string `json:"toName"`
+	MinorUnits   int64  `json:"minorUnits"`
+	Currency     string `json:"currency"`
+	Cancelled    bool   `json:"cancelled"`
+	CreatedAt    string `json:"createdAt"`
+}
+
+type ReceiptDraft struct {
+	ID                   string                  `json:"id"`
+	FileName             string                  `json:"fileName"`
+	OCRText              string                  `json:"ocrText"`
+	SuggestedDescription string                  `json:"suggestedDescription"`
+	SuggestedAmountMinor int64                   `json:"suggestedAmountMinor"`
+	Items                []ReceiptItemSuggestion `json:"items"`
+	Engine               string                  `json:"engine"`
+	DetectedCurrency     string                  `json:"detectedCurrency,omitempty"`
+	Status               string                  `json:"status"`
+	CreatedAt            string                  `json:"createdAt"`
+}
+
+type ReceiptItemSuggestion struct {
+	Description string `json:"description"`
+	AmountMinor int64  `json:"amountMinor"`
+}
+
+type Share = domain.Share
 
 func New(ctx context.Context, databaseURL string) (*Store, error) {
 	pool, err := pgxpool.New(ctx, databaseURL)
@@ -60,7 +119,7 @@ func New(ctx context.Context, databaseURL string) (*Store, error) {
 	return &Store{Pool: pool}, nil
 }
 
-func (s *Store) CreateGroup(ctx context.Context, id, name, currency, ownerID, ownerName string, memberNames []string) (Group, error) {
+func (s *Store) CreateGroup(ctx context.Context, id, name, currency, ownerID, ownerAccountID, ownerName string, memberNames []string) (Group, error) {
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
 		return Group{}, err
@@ -70,23 +129,23 @@ func (s *Store) CreateGroup(ctx context.Context, id, name, currency, ownerID, ow
 	if strings.TrimSpace(ownerName) == "" {
 		return Group{}, fmt.Errorf("owner name is required")
 	}
-	currency = strings.ToUpper(strings.TrimSpace(currency))
-	if len(currency) != 3 {
-		return Group{}, fmt.Errorf("currency must be a 3-letter ISO code")
+	if strings.TrimSpace(name) == "" {
+		return Group{}, fmt.Errorf("group name is required")
 	}
-
-	if _, err := tx.Exec(ctx, `INSERT INTO members(id, name) VALUES ($1,$2)`, ownerID, strings.TrimSpace(ownerName)); err != nil {
+	currency, err = normalizeCurrency(currency)
+	if err != nil {
 		return Group{}, err
 	}
+
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO groups(id,name,currency,owner_id) VALUES ($1,$2,$3,$4)`,
-		id, strings.TrimSpace(name), currency, ownerID,
+		`INSERT INTO groups(id,name,currency) VALUES ($1,$2,$3)`,
+		id, strings.TrimSpace(name), currency,
 	); err != nil {
 		return Group{}, err
 	}
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO group_members(group_id,member_id,role) VALUES ($1,$2,'owner')`,
-		id, ownerID,
+		`INSERT INTO members(id,name,account_id,group_id,role) VALUES ($1,$2,$3,$4,'owner')`,
+		ownerID, strings.TrimSpace(ownerName), ownerAccountID, id,
 	); err != nil {
 		return Group{}, err
 	}
@@ -98,30 +157,139 @@ func (s *Store) CreateGroup(ctx context.Context, id, name, currency, ownerID, ow
 			continue
 		}
 		memberID := fmt.Sprintf("member-%s-%d", id, i+1)
-		if _, err := tx.Exec(ctx, `INSERT INTO members(id,name) VALUES($1,$2)`, memberID, name); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO members(id,name,group_id,role) VALUES($1,$2,$3,'member')`, memberID, name, id); err != nil {
 			return Group{}, err
 		}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO group_members(group_id,member_id,role) VALUES($1,$2,'member')`,
-			id, memberID,
-		); err != nil {
-			return Group{}, err
-		}
-		members = append(members, Member{ID: memberID, Name: name, Role: "member"})
+		members = append(members, Member{ID: memberID, Name: name, Role: "member", Placeholder: true})
 	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return Group{}, err
 	}
-	return Group{ID: id, Name: strings.TrimSpace(name), Currency: currency, OwnerID: ownerID, Members: members}, nil
+	return Group{ID: id, Name: strings.TrimSpace(name), Currency: currency, OwnerID: ownerID, CurrentMemberID: ownerID, Members: members}, nil
 }
 
-func (s *Store) ListGroups(ctx context.Context) ([]Group, error) {
+func normalizeCurrency(value string) (string, error) {
+	code := strings.ToUpper(strings.TrimSpace(value))
+	if _, err := domain.CurrencyDigits(code); err != nil || code == "XXX" {
+		return "", ErrInvalidCurrency
+	}
+	return code, nil
+}
+
+func (s *Store) UpdateGroupCurrency(ctx context.Context, groupID, updatedBy, value string) (string, error) {
+	code, err := normalizeCurrency(value)
+	if err != nil {
+		return "", err
+	}
+
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+
+	var currentCurrency string
+	if err := tx.QueryRow(ctx, `SELECT currency FROM groups WHERE id=$1 FOR UPDATE`, groupID).Scan(&currentCurrency); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrGroupNotFound
+		}
+		return "", err
+	}
+	var ownerID string
+	if err := tx.QueryRow(ctx, `
+		SELECT id FROM members WHERE group_id=$1 AND role='owner' AND active=TRUE FOR UPDATE
+	`, groupID).Scan(&ownerID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", ErrNotGroupOwner
+		}
+		return "", err
+	}
+	if ownerID != updatedBy {
+		return "", ErrNotGroupOwner
+	}
+	oldDigits, err := domain.CurrencyDigits(currentCurrency)
+	if err != nil {
+		return "", err
+	}
+	newDigits, err := domain.CurrencyDigits(code)
+	if err != nil {
+		return "", ErrInvalidCurrency
+	}
+	if oldDigits != newDigits {
+		return "", ErrCurrencyScaleMismatch
+	}
+	if _, err := tx.Exec(ctx, `UPDATE groups SET currency=$1 WHERE id=$2`, code, groupID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE expenses SET currency=$1 WHERE group_id=$2`, code, groupID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE settlements SET currency=$1 WHERE group_id=$2`, code, groupID); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return code, nil
+}
+
+func (s *Store) DeleteGroup(ctx context.Context, groupID, deletedBy string) error {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var existingGroupID string
+	if err := tx.QueryRow(ctx, `SELECT id FROM groups WHERE id=$1 FOR UPDATE`, groupID).Scan(&existingGroupID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrGroupNotFound
+		}
+		return err
+	}
+	var ownerID string
+	if err := tx.QueryRow(ctx, `
+		SELECT id FROM members WHERE group_id=$1 AND role='owner' AND active=TRUE FOR UPDATE
+	`, groupID).Scan(&ownerID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotGroupOwner
+		}
+		return err
+	}
+	if ownerID != deletedBy {
+		return ErrNotGroupOwner
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM group_invites WHERE group_id=$1`, groupID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM receipt_drafts WHERE group_id=$1`, groupID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM settlements WHERE group_id=$1`, groupID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM expenses WHERE group_id=$1`, groupID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM members WHERE group_id=$1`, groupID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM groups WHERE id=$1`, groupID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) ListGroups(ctx context.Context, memberID string) ([]Group, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT g.id,g.name,g.currency,g.owner_id,g.closed
+		SELECT g.id,g.name,g.currency,owner.id,g.closed,m.id
 		FROM groups g
+		JOIN members m ON m.group_id=g.id AND m.active=TRUE
+		JOIN members owner ON owner.group_id=g.id AND owner.role='owner'
+		WHERE m.account_id=$1
 		ORDER BY g.created_at DESC
-	`)
+	`, memberID)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +298,7 @@ func (s *Store) ListGroups(ctx context.Context) ([]Group, error) {
 	groups := make([]Group, 0)
 	for rows.Next() {
 		var group Group
-		if err := rows.Scan(&group.ID, &group.Name, &group.Currency, &group.OwnerID, &group.Closed); err != nil {
+		if err := rows.Scan(&group.ID, &group.Name, &group.Currency, &group.OwnerID, &group.Closed, &group.CurrentMemberID); err != nil {
 			return nil, err
 		}
 		members, err := s.membersForGroup(ctx, group.ID)
@@ -143,13 +311,234 @@ func (s *Store) ListGroups(ctx context.Context) ([]Group, error) {
 	return groups, rows.Err()
 }
 
+func (s *Store) IsGroupMember(ctx context.Context, groupID, accountID string) (bool, error) {
+	var exists bool
+	err := s.Pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM members
+			WHERE group_id=$1 AND account_id=$2 AND active=TRUE
+		)
+	`, groupID, accountID).Scan(&exists)
+	return exists, err
+}
+
+func (s *Store) MemberIDForAccountGroup(ctx context.Context, groupID, accountID string) (string, error) {
+	var memberID string
+	err := s.Pool.QueryRow(ctx, `
+		SELECT id FROM members
+		WHERE group_id=$1 AND account_id=$2 AND active=TRUE
+	`, groupID, accountID).Scan(&memberID)
+	return memberID, err
+}
+
+func (s *Store) CreateInvite(ctx context.Context, groupID, createdBy, tokenHash, invitedEmail, placeholderMemberID string, expiresAt time.Time) error {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	var closed bool
+	if err := tx.QueryRow(ctx, `SELECT closed FROM groups WHERE id=$1 FOR UPDATE`, groupID).Scan(&closed); err != nil {
+		return err
+	}
+	if closed {
+		return fmt.Errorf("group is closed")
+	}
+	if err := requireGroupMembers(ctx, tx, groupID, []string{createdBy}); err != nil {
+		return err
+	}
+	if placeholderMemberID != "" {
+		if err := requireGroupMembers(ctx, tx, groupID, []string{placeholderMemberID}); err != nil {
+			return fmt.Errorf("invite placeholder must be an active group member")
+		}
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO group_invites(token_hash,group_id,created_by,placeholder_member_id,invited_email,expires_at)
+		VALUES($1,$2,$3,NULLIF($4,''),NULLIF(LOWER($5),''),$6)
+	`, tokenHash, groupID, createdBy, placeholderMemberID, strings.TrimSpace(invitedEmail), expiresAt)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) AcceptInvite(ctx context.Context, tokenHash string, account Account, memberID string) (Group, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Group{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var groupID, placeholderID, invitedEmail string
+	err = tx.QueryRow(ctx, `
+		SELECT group_id,COALESCE(placeholder_member_id,''),COALESCE(invited_email,'')
+		FROM group_invites
+		WHERE token_hash=$1 AND claimed_at IS NULL AND expires_at>NOW()
+		FOR UPDATE
+	`, tokenHash).Scan(&groupID, &placeholderID, &invitedEmail)
+	if err != nil {
+		return Group{}, fmt.Errorf("invite is invalid, expired, or already accepted")
+	}
+	if invitedEmail != "" && !strings.EqualFold(invitedEmail, account.Email) {
+		return Group{}, fmt.Errorf("this invitation was sent to a different email address")
+	}
+
+	var closed bool
+	if err := tx.QueryRow(ctx, `SELECT closed FROM groups WHERE id=$1 FOR UPDATE`, groupID).Scan(&closed); err != nil {
+		return Group{}, err
+	}
+	if closed {
+		return Group{}, fmt.Errorf("group is closed")
+	}
+	if placeholderID != "" {
+		if err := requireGroupMembers(ctx, tx, groupID, []string{placeholderID}); err != nil {
+			return Group{}, fmt.Errorf("invited placeholder is no longer an active group member")
+		}
+		var linkedElsewhere bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM members
+				WHERE group_id=$1 AND account_id=$2 AND id<>$3 AND active=TRUE
+			)
+		`, groupID, account.ID, placeholderID).Scan(&linkedElsewhere); err != nil {
+			return Group{}, err
+		}
+		if linkedElsewhere {
+			return Group{}, fmt.Errorf("you are already represented by another member of this group")
+		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE members SET account_id=$1 WHERE id=$2 AND group_id=$3 AND account_id IS NULL
+		`, account.ID, placeholderID, groupID)
+		if err != nil {
+			return Group{}, err
+		}
+		if tag.RowsAffected() == 0 {
+			var linkedAccountID string
+			if err := tx.QueryRow(ctx, `SELECT COALESCE(account_id,'') FROM members WHERE id=$1 AND group_id=$2`, placeholderID, groupID).Scan(&linkedAccountID); err != nil {
+				return Group{}, err
+			}
+			if linkedAccountID != account.ID {
+				return Group{}, fmt.Errorf("this group member is already linked to another account")
+			}
+		}
+	} else {
+		var existing bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM members
+				WHERE group_id=$1 AND account_id=$2 AND active=TRUE
+			)
+		`, groupID, account.ID).Scan(&existing); err != nil {
+			return Group{}, err
+		}
+		if existing {
+			return Group{}, fmt.Errorf("you are already a member of this group")
+		}
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO members(id,name,account_id,group_id,role) VALUES($1,$2,$3,$4,'member')
+		`, memberID, account.Name, account.ID, groupID); err != nil {
+			return Group{}, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE group_invites SET claimed_at=NOW() WHERE token_hash=$1`, tokenHash); err != nil {
+		return Group{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Group{}, err
+	}
+
+	var group Group
+	if err := s.Pool.QueryRow(ctx, `
+		SELECT g.id,g.name,g.currency,owner.id,g.closed
+		FROM groups g JOIN members owner ON owner.group_id=g.id AND owner.role='owner'
+		WHERE g.id=$1
+	`, groupID).Scan(&group.ID, &group.Name, &group.Currency, &group.OwnerID, &group.Closed); err != nil {
+		return Group{}, err
+	}
+	group.Members, err = s.membersForGroup(ctx, groupID)
+	return group, err
+}
+
+func (s *Store) SaveReceiptDraft(ctx context.Context, draft ReceiptDraft, groupID, uploadedBy string) error {
+	if draft.Items == nil {
+		draft.Items = []ReceiptItemSuggestion{}
+	}
+	items, err := json.Marshal(draft.Items)
+	if err != nil {
+		return err
+	}
+	_, err = s.Pool.Exec(ctx, `
+		INSERT INTO receipt_drafts(id,group_id,uploaded_by,file_name,ocr_text,items,suggested_description,suggested_amount_minor,engine)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+	`, draft.ID, groupID, uploadedBy, draft.FileName, draft.OCRText, items, draft.SuggestedDescription, draft.SuggestedAmountMinor, draft.Engine)
+	return err
+}
+
+func (s *Store) ListReceiptDrafts(ctx context.Context, groupID string) ([]ReceiptDraft, error) {
+	rows, err := s.Pool.Query(ctx, `
+		SELECT id,file_name,ocr_text,items,suggested_description,suggested_amount_minor,status,created_at,engine
+		FROM receipt_drafts WHERE group_id=$1 ORDER BY created_at DESC
+	`, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	drafts := make([]ReceiptDraft, 0)
+	for rows.Next() {
+		var draft ReceiptDraft
+		var createdAt time.Time
+		var items []byte
+		if err := rows.Scan(&draft.ID, &draft.FileName, &draft.OCRText, &items, &draft.SuggestedDescription,
+			&draft.SuggestedAmountMinor, &draft.Status, &createdAt, &draft.Engine); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(items, &draft.Items); err != nil {
+			return nil, err
+		}
+		if draft.Items == nil {
+			draft.Items = []ReceiptItemSuggestion{}
+		}
+		draft.CreatedAt = createdAt.Format(time.RFC3339)
+		drafts = append(drafts, draft)
+	}
+	return drafts, rows.Err()
+}
+
+func (s *Store) MarkReceiptDraftUsed(ctx context.Context, groupID, draftID string) error {
+	tag, err := s.Pool.Exec(ctx, `
+		UPDATE receipt_drafts SET status='used'
+		WHERE id=$1 AND group_id=$2 AND status='review'
+	`, draftID, groupID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("receipt draft was not found or has already been used")
+	}
+	return nil
+}
+
+// DeleteReceiptDraft removes a draft scoped to its group and returns the stored
+// image path (empty when none was stored). It returns ErrNotFound for unknown
+// or cross-group IDs.
+func (s *Store) DeleteReceiptDraft(ctx context.Context, groupID, draftID string) (string, error) {
+	var filePath string
+	err := s.Pool.QueryRow(ctx, `
+		DELETE FROM receipt_drafts WHERE id=$1 AND group_id=$2 RETURNING file_path
+	`, draftID, groupID).Scan(&filePath)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return filePath, err
+}
+
 func (s *Store) membersForGroup(ctx context.Context, groupID string) ([]Member, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT m.id,m.name,gm.role
-		FROM group_members gm
-		JOIN members m ON m.id = gm.member_id
-		WHERE gm.group_id=$1 AND gm.active=TRUE
-		ORDER BY gm.role='owner' DESC,m.name
+		SELECT id,name,role,account_id IS NULL
+		FROM members
+		WHERE group_id=$1 AND active=TRUE
+		ORDER BY role='owner' DESC,name
 	`, groupID)
 	if err != nil {
 		return nil, err
@@ -159,7 +548,7 @@ func (s *Store) membersForGroup(ctx context.Context, groupID string) ([]Member, 
 	members := make([]Member, 0)
 	for rows.Next() {
 		var member Member
-		if err := rows.Scan(&member.ID, &member.Name, &member.Role); err != nil {
+		if err := rows.Scan(&member.ID, &member.Name, &member.Role, &member.Placeholder); err != nil {
 			return nil, err
 		}
 		members = append(members, member)
@@ -167,31 +556,29 @@ func (s *Store) membersForGroup(ctx context.Context, groupID string) ([]Member, 
 	return members, rows.Err()
 }
 
-func (s *Store) CreateExpense(ctx context.Context, expenseID, groupID, description, expenseDate, createdBy string, amountMinor int64, payers []Payer, participantIDs []string) (Expense, error) {
+func (s *Store) CreateExpense(ctx context.Context, expenseID, groupID, description, expenseDate, createdBy string, amountMinor int64, payers []Payer, participantIDs []string, splitMethod string, exact, percentages []int64, items []domain.ItemAllocation) (Expense, error) {
 	if amountMinor <= 0 {
 		return Expense{}, fmt.Errorf("amount must be positive")
 	}
 	if len(payers) == 0 || len(participantIDs) == 0 {
 		return Expense{}, fmt.Errorf("payers and participants are required")
 	}
-
-	var payerTotal int64
-	for _, payer := range payers {
-		payerTotal += payer.MinorUnits
-	}
-	if payerTotal != amountMinor {
-		return Expense{}, fmt.Errorf("payer contributions must total the expense")
+	if err := validatePayers(amountMinor, payers); err != nil {
+		return Expense{}, err
 	}
 
-	currency, err := s.groupCurrency(ctx, groupID)
+	shares, err := domain.AllocateSplit(amountMinor, splitMethod, participantIDs, exact, percentages, items)
 	if err != nil {
 		return Expense{}, err
 	}
-	if createdBy == "" {
-		err := s.Pool.QueryRow(ctx, `SELECT owner_id FROM groups WHERE id=$1`, groupID).Scan(&createdBy)
-		if err != nil {
-			return Expense{}, err
-		}
+	splitData, err := json.Marshal(SplitData{
+		ParticipantIDs: participantIDs, ExactShares: exact, Percentages: percentages, Items: items,
+	})
+	if err != nil {
+		return Expense{}, err
+	}
+	if strings.TrimSpace(description) == "" {
+		return Expense{}, fmt.Errorf("description is required")
 	}
 
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
@@ -200,37 +587,33 @@ func (s *Store) CreateExpense(ctx context.Context, expenseID, groupID, descripti
 	}
 	defer tx.Rollback(ctx)
 
+	var currency string
+	var closed bool
+	if err := tx.QueryRow(ctx, `SELECT currency,closed FROM groups WHERE id=$1 FOR UPDATE`, groupID).Scan(&currency, &closed); err != nil {
+		return Expense{}, err
+	}
+	if closed {
+		return Expense{}, fmt.Errorf("group is closed")
+	}
+	if err := requireGroupMembers(ctx, tx, groupID, append(append([]string{}, participantIDs...), payerIDs(payers)...)); err != nil {
+		return Expense{}, err
+	}
+	if createdBy == "" {
+		return Expense{}, fmt.Errorf("expense creator is required")
+	}
+	if err := requireGroupMembers(ctx, tx, groupID, []string{createdBy}); err != nil {
+		return Expense{}, err
+	}
+
 	if _, err := tx.Exec(ctx,
-		`INSERT INTO expenses(id,group_id,description,amount_minor,currency,expense_date,created_by)
-		 VALUES($1,$2,$3,$4,$5,$6,$7)`,
-		expenseID, groupID, strings.TrimSpace(description), amountMinor, currency, expenseDate, createdBy,
+		`INSERT INTO expenses(id,group_id,description,amount_minor,currency,expense_date,created_by,split_method,split_data)
+		 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		expenseID, groupID, strings.TrimSpace(description), amountMinor, currency, expenseDate, createdBy, splitMethod, splitData,
 	); err != nil {
 		return Expense{}, err
 	}
-	for _, payer := range payers {
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO expense_payers(expense_id,member_id,minor_units) VALUES($1,$2,$3)`,
-			expenseID, payer.MemberID, payer.MinorUnits,
-		); err != nil {
-			return Expense{}, err
-		}
-	}
-
-	base := amountMinor / int64(len(participantIDs))
-	remainder := amountMinor % int64(len(participantIDs))
-	shares := make([]Share, len(participantIDs))
-	for i, memberID := range participantIDs {
-		shareAmount := base
-		if int64(i) < remainder {
-			shareAmount++
-		}
-		shares[i] = Share{MemberID: memberID, MinorUnits: shareAmount}
-		if _, err := tx.Exec(ctx,
-			`INSERT INTO expense_shares(expense_id,member_id,minor_units) VALUES($1,$2,$3)`,
-			expenseID, memberID, shareAmount,
-		); err != nil {
-			return Expense{}, err
-		}
+	if err := insertExpenseAllocations(ctx, tx, expenseID, payers, shares); err != nil {
+		return Expense{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -238,8 +621,164 @@ func (s *Store) CreateExpense(ctx context.Context, expenseID, groupID, descripti
 	}
 	return Expense{
 		ID: expenseID, Description: strings.TrimSpace(description), AmountMinor: amountMinor,
-		Currency: currency, ExpenseDate: expenseDate, Payers: payers, Shares: shares,
+		Currency: currency, ExpenseDate: expenseDate, CreatedBy: createdBy, SplitMethod: splitMethod,
+		SplitData: SplitData{
+			ParticipantIDs: participantIDs, ExactShares: exact, Percentages: percentages, Items: items,
+		},
+		Version: 1, Payers: payers, Shares: shares,
 	}, nil
+}
+
+func (s *Store) UpdateExpense(ctx context.Context, expenseID, groupID, updatedBy string, expectedVersion int, description, expenseDate string, amountMinor int64, payers []Payer, participantIDs []string, splitMethod string, exact, percentages []int64, items []domain.ItemAllocation) (Expense, error) {
+	shares, err := domain.AllocateSplit(amountMinor, splitMethod, participantIDs, exact, percentages, items)
+	if err != nil {
+		return Expense{}, err
+	}
+	splitData, err := json.Marshal(SplitData{
+		ParticipantIDs: participantIDs, ExactShares: exact, Percentages: percentages, Items: items,
+	})
+	if err != nil {
+		return Expense{}, err
+	}
+	if expectedVersion < 1 || strings.TrimSpace(description) == "" {
+		return Expense{}, fmt.Errorf("a description and current expense version are required")
+	}
+	if err := validatePayers(amountMinor, payers); err != nil {
+		return Expense{}, err
+	}
+
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Expense{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var currency, createdBy string
+	var currentVersion int
+	var closed bool
+	if err := tx.QueryRow(ctx, `
+		SELECT e.currency,e.created_by,e.version,g.closed
+		FROM expenses e JOIN groups g ON g.id=e.group_id
+		WHERE e.id=$1 AND e.group_id=$2
+		FOR UPDATE OF e,g
+	`, expenseID, groupID).Scan(&currency, &createdBy, &currentVersion, &closed); err != nil {
+		return Expense{}, err
+	}
+	if closed {
+		return Expense{}, fmt.Errorf("group is closed")
+	}
+	var ownerID string
+	if err := tx.QueryRow(ctx, `SELECT id FROM members WHERE group_id=$1 AND role='owner'`, groupID).Scan(&ownerID); err != nil {
+		return Expense{}, err
+	}
+	if updatedBy != createdBy && updatedBy != ownerID {
+		return Expense{}, fmt.Errorf("only the expense creator or group owner may edit it")
+	}
+	if currentVersion != expectedVersion {
+		return Expense{}, fmt.Errorf("expense changed since it was loaded; refresh and try again")
+	}
+	if err := requireGroupMembers(ctx, tx, groupID, append(append([]string{}, participantIDs...), payerIDs(payers)...)); err != nil {
+		return Expense{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE expenses SET description=$1,amount_minor=$2,expense_date=$3,
+			split_method=$4,split_data=$5,version=version+1,updated_at=NOW()
+		WHERE id=$6 AND group_id=$7
+	`, strings.TrimSpace(description), amountMinor, expenseDate, splitMethod, splitData, expenseID, groupID); err != nil {
+		return Expense{}, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM expense_payers WHERE expense_id=$1`, expenseID); err != nil {
+		return Expense{}, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM expense_shares WHERE expense_id=$1`, expenseID); err != nil {
+		return Expense{}, err
+	}
+	if err := insertExpenseAllocations(ctx, tx, expenseID, payers, shares); err != nil {
+		return Expense{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Expense{}, err
+	}
+	return Expense{
+		ID: expenseID, Description: strings.TrimSpace(description), AmountMinor: amountMinor,
+		Currency: currency, ExpenseDate: expenseDate, CreatedBy: createdBy, SplitMethod: splitMethod,
+		SplitData: SplitData{
+			ParticipantIDs: participantIDs, ExactShares: exact, Percentages: percentages, Items: items,
+		},
+		Version: currentVersion + 1, Payers: payers, Shares: shares,
+	}, nil
+}
+
+func validatePayers(total int64, payers []Payer) error {
+	if total <= 0 || len(payers) == 0 {
+		return fmt.Errorf("positive expense amount and at least one payer are required")
+	}
+	var payerTotal int64
+	for _, payer := range payers {
+		if payer.MinorUnits < 0 || payer.MinorUnits > total-payerTotal {
+			return fmt.Errorf("payer contributions must be non-negative and total the expense")
+		}
+		payerTotal += payer.MinorUnits
+	}
+	if payerTotal != total {
+		return fmt.Errorf("payer contributions must total the expense")
+	}
+	return nil
+}
+
+func payerIDs(payers []Payer) []string {
+	ids := make([]string, len(payers))
+	for i, payer := range payers {
+		ids[i] = payer.MemberID
+	}
+	return ids
+}
+
+func insertExpenseAllocations(ctx context.Context, tx pgx.Tx, expenseID string, payers []Payer, shares []Share) error {
+	for _, payer := range payers {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO expense_payers(expense_id,member_id,minor_units) VALUES($1,$2,$3)`,
+			expenseID, payer.MemberID, payer.MinorUnits,
+		); err != nil {
+			return err
+		}
+	}
+	for _, share := range shares {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO expense_shares(expense_id,member_id,minor_units) VALUES($1,$2,$3)`,
+			expenseID, share.MemberID, share.MinorUnits,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func requireGroupMembers(ctx context.Context, tx pgx.Tx, groupID string, memberIDs []string) error {
+	if len(memberIDs) == 0 {
+		return fmt.Errorf("group members are required")
+	}
+	seen := make(map[string]struct{}, len(memberIDs))
+	uniqueIDs := make([]string, 0, len(memberIDs))
+	for _, memberID := range memberIDs {
+		if _, exists := seen[memberID]; exists {
+			continue
+		}
+		seen[memberID] = struct{}{}
+		uniqueIDs = append(uniqueIDs, memberID)
+	}
+	var count int
+	err := tx.QueryRow(ctx, `
+		SELECT COUNT(*) FROM members
+		WHERE group_id=$1 AND id=ANY($2) AND active=TRUE
+	`, groupID, uniqueIDs).Scan(&count)
+	if err != nil {
+		return err
+	}
+	if count != len(uniqueIDs) {
+		return fmt.Errorf("all payers and participants must be active group members")
+	}
+	return nil
 }
 
 func (s *Store) groupCurrency(ctx context.Context, groupID string) (string, error) {
@@ -248,9 +787,13 @@ func (s *Store) groupCurrency(ctx context.Context, groupID string) (string, erro
 	return currency, err
 }
 
+func (s *Store) CurrencyForGroup(ctx context.Context, groupID string) (string, error) {
+	return s.groupCurrency(ctx, groupID)
+}
+
 func (s *Store) ListExpenses(ctx context.Context, groupID string) ([]Expense, error) {
 	rows, err := s.Pool.Query(ctx, `
-		SELECT id,description,amount_minor,currency,expense_date::text
+		SELECT id,description,amount_minor,currency,expense_date::text,created_by,split_method,split_data,version
 		FROM expenses WHERE group_id=$1
 		ORDER BY expense_date DESC, created_at DESC
 	`, groupID)
@@ -262,7 +805,11 @@ func (s *Store) ListExpenses(ctx context.Context, groupID string) ([]Expense, er
 	expenses := make([]Expense, 0)
 	for rows.Next() {
 		var expense Expense
-		if err := rows.Scan(&expense.ID, &expense.Description, &expense.AmountMinor, &expense.Currency, &expense.ExpenseDate); err != nil {
+		var splitData []byte
+		if err := rows.Scan(&expense.ID, &expense.Description, &expense.AmountMinor, &expense.Currency, &expense.ExpenseDate, &expense.CreatedBy, &expense.SplitMethod, &splitData, &expense.Version); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(splitData, &expense.SplitData); err != nil {
 			return nil, err
 		}
 		expense.Payers, err = s.expensePayers(ctx, expense.ID)
@@ -379,19 +926,161 @@ func (s *Store) Balances(ctx context.Context, groupID string) (map[string]int64,
 	return balances, nil
 }
 
-func (s *Store) CreateSettlement(ctx context.Context, id, groupID, fromMemberID, toMemberID string, minorUnits int64) error {
-	if minorUnits <= 0 {
+func (s *Store) CreateSettlement(ctx context.Context, id, groupID, createdBy, fromMemberID, toMemberID string, minorUnits int64) error {
+	if minorUnits <= 0 || fromMemberID == toMemberID {
 		return fmt.Errorf("settlement amount must be positive")
 	}
 	currency, err := s.groupCurrency(ctx, groupID)
 	if err != nil {
 		return err
 	}
-	_, err = s.Pool.Exec(ctx, `
-		INSERT INTO settlements(id,group_id,from_member_id,to_member_id,minor_units,currency)
-		VALUES($1,$2,$3,$4,$5,$6)
-	`, id, groupID, fromMemberID, toMemberID, minorUnits, currency)
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var closed bool
+	if err := tx.QueryRow(ctx, `SELECT closed FROM groups WHERE id=$1 FOR UPDATE`, groupID).Scan(&closed); err != nil {
+		return err
+	}
+	if closed {
+		return fmt.Errorf("group is closed")
+	}
+	if err := requireGroupMembers(ctx, tx, groupID, []string{createdBy, fromMemberID, toMemberID}); err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `
+		INSERT INTO settlements(id,group_id,from_member_id,to_member_id,minor_units,currency,created_by)
+		VALUES($1,$2,$3,$4,$5,$6,$7)
+	`, id, groupID, fromMemberID, toMemberID, minorUnits, currency, createdBy)
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) ListSettlements(ctx context.Context, groupID string) ([]Settlement, error) {
+	rows, err := s.Pool.Query(ctx, `
+		SELECT s.id,s.from_member_id,sender.name,s.to_member_id,recipient.name,
+			s.minor_units,s.currency,s.cancelled,s.created_at
+		FROM settlements s
+		JOIN members sender ON sender.id=s.from_member_id
+		JOIN members recipient ON recipient.id=s.to_member_id
+		WHERE s.group_id=$1
+		ORDER BY s.created_at DESC
+	`, groupID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	settlements := make([]Settlement, 0)
+	for rows.Next() {
+		var settlement Settlement
+		var createdAt time.Time
+		if err := rows.Scan(
+			&settlement.ID, &settlement.FromMemberID, &settlement.FromName,
+			&settlement.ToMemberID, &settlement.ToName, &settlement.MinorUnits,
+			&settlement.Currency, &settlement.Cancelled, &createdAt,
+		); err != nil {
+			return nil, err
+		}
+		settlement.CreatedAt = createdAt.Format(time.RFC3339)
+		settlements = append(settlements, settlement)
+	}
+	return settlements, rows.Err()
+}
+
+func (s *Store) RequestMagicLink(ctx context.Context, email, tokenHash string, expiresAt time.Time) (Account, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Account{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	account := Account{
+		ID:    "account-" + tokenHash[:24],
+		Name:  strings.SplitN(email, "@", 2)[0],
+		Email: email,
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO accounts(id,name,email) VALUES($1,$2,$3)
+		ON CONFLICT DO NOTHING
+	`, account.ID, account.Name, account.Email); err != nil {
+		return Account{}, err
+	}
+	if err := tx.QueryRow(ctx, `
+		SELECT id,name,email FROM accounts WHERE LOWER(email)=LOWER($1)
+	`, email).Scan(&account.ID, &account.Name, &account.Email); err != nil {
+		return Account{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO magic_link_tokens(token_hash,account_id,expires_at) VALUES($1,$2,$3)
+	`, tokenHash, account.ID, expiresAt); err != nil {
+		return Account{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Account{}, err
+	}
+	return account, nil
+}
+
+func (s *Store) ConsumeMagicLink(ctx context.Context, tokenHash, sessionHash string, expiresAt time.Time) (Account, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Account{}, err
+	}
+	defer tx.Rollback(ctx)
+
+	var account Account
+	err = tx.QueryRow(ctx, `
+		UPDATE magic_link_tokens
+		SET consumed_at=NOW()
+		WHERE token_hash=$1 AND consumed_at IS NULL AND expires_at>NOW()
+		RETURNING account_id
+	`, tokenHash).Scan(&account.ID)
+	if err != nil {
+		return Account{}, err
+	}
+	if err := tx.QueryRow(ctx, `
+		SELECT id,name,email FROM accounts WHERE id=$1
+	`, account.ID).Scan(&account.ID, &account.Name, &account.Email); err != nil {
+		return Account{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO sessions(token_hash,account_id,expires_at) VALUES($1,$2,$3)
+	`, sessionHash, account.ID, expiresAt); err != nil {
+		return Account{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Account{}, err
+	}
+	return account, nil
+}
+
+func (s *Store) AccountForSession(ctx context.Context, tokenHash string) (Account, error) {
+	var account Account
+	err := s.Pool.QueryRow(ctx, `
+		SELECT a.id,a.name,a.email
+		FROM sessions s JOIN accounts a ON a.id=s.account_id
+		WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>NOW()
+	`, tokenHash).Scan(&account.ID, &account.Name, &account.Email)
+	return account, err
+}
+
+func (s *Store) RevokeSession(ctx context.Context, tokenHash string) error {
+	_, err := s.Pool.Exec(ctx, `
+		UPDATE sessions SET revoked_at=NOW()
+		WHERE token_hash=$1 AND revoked_at IS NULL
+	`, tokenHash)
 	return err
+}
+
+func (s *Store) GetAccount(ctx context.Context, memberID string) (Account, error) {
+	var account Account
+	err := s.Pool.QueryRow(ctx, `
+		SELECT id,name,email FROM accounts WHERE id=$1
+	`, memberID).Scan(&account.ID, &account.Name, &account.Email)
+	return account, err
 }
 
 func (s *Store) Close() {

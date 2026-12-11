@@ -5,6 +5,8 @@ services:
       POSTGRES_DB: payup
       POSTGRES_USER: payup
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-payup}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:
@@ -13,17 +15,52 @@ services:
       timeout: 5s
       retries: 10
 
+  # Self-hosted vision-language model for receipt scanning. Not published to the
+  # host: only the backend reaches it over the compose network.
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+    restart: unless-stopped
+
+  # One-shot: downloads the model into the ollama-models volume (a no-op once cached).
+  ollama-pull:
+    image: ollama/ollama:latest
+    entrypoint: ["ollama", "pull", "${OLLAMA_MODEL:-qwen2.5vl:3b}"]
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
   backend:
     build: ./backend
     environment:
       DATABASE_URL: postgres://payup:${POSTGRES_PASSWORD:-payup}@postgres:5432/payup?sslmode=disable
       PORT: "8080"
+      APP_ENV: ${APP_ENV:-development}
+      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8081}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:5173 http://127.0.0.1:5173 http://localhost:8081 http://127.0.0.1:8081}
     ports:
       - "${BACKEND_PORT:-8080}:8080"
     depends_on:
       postgres:
         condition: service_healthy
+      ollama-pull:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   frontend:
@@ -39,3 +76,4 @@ services:
 
 volumes:
   postgres-data:
+  ollama-models:
