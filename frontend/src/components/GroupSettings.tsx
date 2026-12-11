@@ -6,6 +6,7 @@ import { CurrencyPicker } from "@/components/CurrencyPicker"
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Separator } from "@/components/ui/separator"
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
 
 function fractionDigits(code: string) {
@@ -76,7 +77,7 @@ export function GroupSettings({ group, onDeleted }: GroupSettingsProps) {
             <DialogTitle>Group settings</DialogTitle>
             <DialogDescription>Manage the group currency or permanently delete this group.</DialogDescription>
           </DialogHeader>
-          <FieldGroup>
+          <FieldGroup className="gap-6">
             <Field>
               <FieldLabel htmlFor="group-currency">Currency</FieldLabel>
               <CurrencyPicker id="group-currency" value={currency} onChange={setCurrency} filter={sameScale} />
@@ -97,8 +98,9 @@ export function GroupSettings({ group, onDeleted }: GroupSettingsProps) {
             >
               Change currency
             </Button>
+            <Separator />
             <Field>
-              <FieldLabel>Delete group</FieldLabel>
+              <FieldLabel className="text-owes">Delete group</FieldLabel>
               <FieldDescription>This permanently removes the group, its expenses, settlements, invitations, and receipt drafts.</FieldDescription>
               {deleteGroup.error && <p role="alert" className="text-sm text-destructive">{deleteGroup.error.message}</p>}
             </Field>
