@@ -148,7 +148,7 @@ func run() error {
 	})
 	r.Get("/docs", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PayUp API Reference</title><style>body{margin:0}scalar-api-reference{display:block;min-height:100dvh}</style><script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script></head><body><scalar-api-reference spec-url="/api/openapi.yaml"></scalar-api-reference></body></html>`)
+		_, _ = io.WriteString(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PayUp API Reference</title><style>body{margin:0}</style></head><body><div id="app"></div><script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.88.0"></script><script>Scalar.createApiReference("#app", { url: "/api/openapi.yaml" })</script></body></html>`)
 	})
 
 	r.Post("/api/v1/auth/magic-links", func(w http.ResponseWriter, r *http.Request) {
