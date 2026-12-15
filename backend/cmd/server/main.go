@@ -23,6 +23,8 @@ import (
 	"github.com/go-chi/cors"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"payup/internal/auth"
 	"payup/internal/domain"
 	"payup/internal/logging"
@@ -129,6 +131,21 @@ func validateSignup(request signupRequest) (name, email string, err error) {
 		return "", "", errors.New("enter a name up to 100 characters")
 	}
 	return name, email, nil
+}
+
+// storeFailure writes a store error to the client; raw database errors are logged and replaced by a generic message.
+func storeFailure(w http.ResponseWriter, status int, err error) {
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		slog.Error("store lookup found no rows", "error", err)
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	case errors.As(err, &pgErr):
+		slog.Error("database error", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "request could not be completed"})
+	default:
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+	}
 }
 
 func ceremonyFailed(w http.ResponseWriter, err error, message string) {
@@ -654,7 +671,7 @@ func run() error {
 			account, _ := auth.CurrentAccount(r.Context())
 			group, err := s.AcceptInvite(r.Context(), auth.HashToken(chi.URLParam(r, "token")), account, id("member"))
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusBadRequest, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, group)
@@ -663,7 +680,8 @@ func run() error {
 			account, _ := auth.CurrentAccount(r.Context())
 			groups, err := s.ListGroups(r.Context(), account.ID)
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				slog.Error("could not load groups", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load groups"})
 				return
 			}
 			writeJSON(w, http.StatusOK, groups)
@@ -679,7 +697,7 @@ func run() error {
 			account, _ := auth.CurrentAccount(r.Context())
 			group, err := s.CreateGroup(r.Context(), groupID, request.Name, request.Currency, id("member"), account.ID, account.Name, request.MemberNames)
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusBadRequest, err)
 				return
 			}
 			writeJSON(w, http.StatusCreated, group)
@@ -771,7 +789,7 @@ func run() error {
 				request.SplitMethod, request.ExactShares, request.Percentages, request.Items,
 			)
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusBadRequest, err)
 				return
 			}
 			writeJSON(w, http.StatusCreated, expense)
@@ -800,7 +818,7 @@ func run() error {
 				request.SplitMethod, request.ExactShares, request.Percentages, request.Items,
 			)
 			if err != nil {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusConflict, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, expense)
@@ -808,7 +826,8 @@ func run() error {
 		r.Get("/expenses", func(w http.ResponseWriter, r *http.Request) {
 			expenses, err := s.ListExpenses(r.Context(), chi.URLParam(r, "groupID"))
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				slog.Error("could not load expenses", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load expenses"})
 				return
 			}
 			writeJSON(w, http.StatusOK, expenses)
@@ -816,7 +835,8 @@ func run() error {
 		r.Get("/balances", func(w http.ResponseWriter, r *http.Request) {
 			balances, err := s.Balances(r.Context(), chi.URLParam(r, "groupID"))
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				slog.Error("could not load balances", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load balances"})
 				return
 			}
 			writeJSON(w, http.StatusOK, balances)
@@ -824,7 +844,8 @@ func run() error {
 		r.Get("/reimbursements", func(w http.ResponseWriter, r *http.Request) {
 			balances, err := s.Balances(r.Context(), chi.URLParam(r, "groupID"))
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				slog.Error("could not load balances", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load balances"})
 				return
 			}
 			plan := domain.ReimbursementPlan(balances)
@@ -848,7 +869,7 @@ func run() error {
 				request.FromMemberID, request.ToMemberID, request.MinorUnits,
 			)
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusBadRequest, err)
 				return
 			}
 			writeJSON(w, http.StatusCreated, map[string]string{"status": "recorded"})
@@ -881,7 +902,7 @@ func run() error {
 				return
 			}
 			if err := s.CreateInvite(r.Context(), chi.URLParam(r, "groupID"), memberID, tokenHash, email, request.PlaceholderMember, time.Now().Add(7*24*time.Hour)); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusBadRequest, err)
 				return
 			}
 			baseURL := strings.TrimRight(os.Getenv("APP_BASE_URL"), "/")
@@ -986,7 +1007,7 @@ func run() error {
 		})
 		r.Post("/receipt-drafts/{draftID}/used", func(w http.ResponseWriter, r *http.Request) {
 			if err := s.MarkReceiptDraftUsed(r.Context(), chi.URLParam(r, "groupID"), chi.URLParam(r, "draftID")); err != nil {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusConflict, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]string{"status": "used"})
@@ -994,7 +1015,8 @@ func run() error {
 		r.Get("/settlements", func(w http.ResponseWriter, r *http.Request) {
 			settlements, err := s.ListSettlements(r.Context(), chi.URLParam(r, "groupID"))
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				slog.Error("could not load settlements", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load settlements"})
 				return
 			}
 			writeJSON(w, http.StatusOK, settlements)
