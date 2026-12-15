@@ -2,6 +2,8 @@ export type Account = {
   id: string
   name: string
   email: string
+  emailVerified: boolean
+  hasPassword: boolean
 }
 
 export type Member = {
@@ -130,10 +132,16 @@ export const api = {
       body: JSON.stringify({ email, returnTo }),
     }),
   verifyMagicLink: (token: string) =>
-    request<{ status: string }>("/api/v1/auth/verify", {
+    request<{ status: string; credentialsReset: boolean }>("/api/v1/auth/verify", {
       method: "POST",
       body: JSON.stringify({ token }),
     }),
+  signup: (body: { name: string; email: string; password: string }) =>
+    request<Account>("/api/v1/auth/signup", { method: "POST", body: JSON.stringify(body) }),
+  login: (body: { email: string; password: string }) =>
+    request<Account>("/api/v1/auth/login", { method: "POST", body: JSON.stringify(body) }),
+  setPassword: (body: { currentPassword?: string; newPassword: string }) =>
+    request<{ status: string }>("/api/v1/auth/password", { method: "PUT", body: JSON.stringify(body) }),
   logout: () => request<{ status: string }>("/api/v1/auth/logout", { method: "POST" }),
   groups: () => request<Group[]>("/api/v1/groups"),
   createGroup: (body: { name: string; currency: string; memberNames: string[] }) =>
