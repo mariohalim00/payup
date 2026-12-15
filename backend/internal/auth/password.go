@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -24,6 +25,9 @@ const (
 	MaxPasswordLength = 128
 )
 
+// argonSem caps concurrent hashes: each holds ~19 MiB, so unbounded signups/logins could exhaust memory.
+var argonSem = make(chan struct{}, max(2, runtime.NumCPU()))
+
 var currentParams = fmt.Sprintf("m=%d,t=%d,p=%d", argonMemory, argonTime, argonThreads)
 
 func ValidatePassword(password string) error {
@@ -39,6 +43,8 @@ func HashPassword(password string) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
+	argonSem <- struct{}{}
+	defer func() { <-argonSem }()
 	key := argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
 	return fmt.Sprintf("$argon2id$v=%d$%s$%s$%s", argon2.Version, currentParams,
 		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
@@ -64,6 +70,8 @@ func VerifyPassword(password, encoded string) (ok, needsRehash bool) {
 	if err != nil || len(want) == 0 {
 		return false, false
 	}
+	argonSem <- struct{}{}
+	defer func() { <-argonSem }()
 	got := argon2.IDKey([]byte(password), salt, t, m, p, uint32(len(want)))
 	if subtle.ConstantTimeCompare(got, want) != 1 {
 		return false, false

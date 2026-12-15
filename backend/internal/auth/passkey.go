@@ -3,6 +3,7 @@ package auth
 import (
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"net/url"
 	"os"
 	"strings"
@@ -52,9 +53,15 @@ type Ceremony struct {
 // Ceremonies holds challenges for 5 minutes, single use.
 // shortcut: in-memory, resets on restart and not shared across instances; move to Postgres if scaling out.
 type Ceremonies struct {
-	mu sync.Mutex
-	m  map[string]Ceremony
+	mu        sync.Mutex
+	m         map[string]Ceremony
+	lastPrune time.Time
 }
+
+const maxCeremonies = 10_000
+
+// ErrTooManyCeremonies means the in-memory ceremony store is full of live entries.
+var ErrTooManyCeremonies = errors.New("too many passkey ceremonies in progress")
 
 func NewCeremonies() *Ceremonies { return &Ceremonies{m: map[string]Ceremony{}} }
 
@@ -68,10 +75,16 @@ func (c *Ceremonies) Put(ceremony Ceremony) (string, error) {
 	ceremony.expires = now.Add(5 * time.Minute)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for key, other := range c.m {
-		if now.After(other.expires) {
-			delete(c.m, key)
+	if len(c.m) >= maxCeremonies || now.Sub(c.lastPrune) > time.Minute {
+		c.lastPrune = now
+		for key, other := range c.m {
+			if now.After(other.expires) {
+				delete(c.m, key)
+			}
 		}
+	}
+	if len(c.m) >= maxCeremonies {
+		return "", ErrTooManyCeremonies
 	}
 	c.m[id] = ceremony
 	return id, nil
