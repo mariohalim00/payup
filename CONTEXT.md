@@ -8,6 +8,18 @@ A shared expense group is a collection of people tracking and settling expenses 
 
 An account is a person's authenticated identity in the application.
 
+## Email Verification
+
+Email verification is proof that an account's holder controls its email address, given by consuming an emailed sign-in link. A password or passkey sign-up starts unverified; verifying an unverified account removes its earlier sign-in methods.
+
+## Sign-in Method
+
+A sign-in method is a way an account proves its identity: an emailed link, a password, or a passkey. Removing the last password or passkey is allowed because the emailed link remains.
+
+## Passkey
+
+A passkey is a device-held credential an account uses to sign in without typing an email or password. An account may have several.
+
 ## Member
 
 A member is a person's participation in a particular shared expense group. The same account may be a member of multiple groups.
