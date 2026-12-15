@@ -45,7 +45,6 @@ services:
     build: ./backend
     environment:
       DATABASE_URL: postgres://payup:${POSTGRES_PASSWORD:-payup}@postgres:5432/payup?sslmode=disable
-      OLLAMA_BASE_URL: http://host.docker.internal:11434
       PORT: "8080"
       APP_ENV: ${APP_ENV:-development}
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8081}
@@ -54,7 +53,7 @@ services:
       SMTP_FROM: ${SMTP_FROM:-}
       SMTP_USERNAME: ${SMTP_USERNAME:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
-      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:5173 http://127.0.0.1:5173 http://localhost:8081 http://127.0.0.1:8081}
     ports:
