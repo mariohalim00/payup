@@ -119,7 +119,20 @@ func setSessionCookie(w http.ResponseWriter, value string, maxAge int) {
 	})
 }
 
+func ceremonyFailed(w http.ResponseWriter, err error, message string) {
+	if errors.Is(err, auth.ErrTooManyCeremonies) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Too many sign-in attempts in progress. Try again shortly."})
+		return
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": message})
+}
+
+// clientIP returns the address appended by the trusted proxy, since leftmost X-Forwarded-For entries are client-controlled.
+// shortcut: assumes exactly one trusted proxy (Traefik) in front; revisit if another proxy layer is added.
 func clientIP(r *http.Request) string {
+	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+		return strings.TrimSpace(forwarded[strings.LastIndex(forwarded, ",")+1:])
+	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
 	}
@@ -153,10 +166,23 @@ func run() error {
 
 	// shortcut: in-memory, resets on restart and not shared across instances; move to Postgres if scaling out.
 	loginLimiter := auth.NewLimiter(5, 15*time.Minute)
+	signupLimiter := auth.NewLimiter(10, time.Hour)
+	magicEmailLimiter := auth.NewLimiter(5, 15*time.Minute)
+	magicIPLimiter := auth.NewLimiter(20, 15*time.Minute)
+
+	// signupBlocked counts every account-creation attempt per IP and reports whether the IP is over its limit.
+	signupBlocked := func(w http.ResponseWriter, r *http.Request) bool {
+		key := "ip:" + clientIP(r)
+		if signupLimiter.Blocked(key) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": tooManyAttempts})
+			return true
+		}
+		signupLimiter.Fail(key)
+		return false
+	}
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
 	r.Use(requestLogger(slog.Default()))
 	r.Use(middleware.Recoverer)
 	allowedOrigins := strings.Fields(os.Getenv("ALLOWED_ORIGINS"))
@@ -208,6 +234,13 @@ func run() error {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		emailKey, ipKey := "email:"+email, "ip:"+clientIP(r)
+		if magicEmailLimiter.Blocked(emailKey) || magicIPLimiter.Blocked(ipKey) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": tooManyAttempts})
+			return
+		}
+		magicEmailLimiter.Fail(emailKey)
+		magicIPLimiter.Fail(ipKey)
 		token, tokenHash, err := auth.NewToken()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create sign-in link"})
@@ -261,6 +294,9 @@ func run() error {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "authenticated", "credentialsReset": credentialsReset})
 	})
 	r.Post("/api/v1/auth/signup", func(w http.ResponseWriter, r *http.Request) {
+		if signupBlocked(w, r) {
+			return
+		}
 		var request signupRequest
 		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -321,6 +357,9 @@ func run() error {
 	passkeyName := func() string { return "Passkey added " + time.Now().Format("2 Jan 2006") }
 
 	r.Post("/api/v1/auth/passkeys/signup/begin", func(w http.ResponseWriter, r *http.Request) {
+		if signupBlocked(w, r) {
+			return
+		}
 		var request signupRequest
 		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -346,7 +385,7 @@ func run() error {
 		}
 		ceremony, err := ceremonies.Put(auth.Ceremony{Session: *data, AccountID: accountID, Name: name, Email: email})
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey signup"})
+			ceremonyFailed(w, err, "could not start passkey signup")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ceremonyId": ceremony, "options": options})
@@ -390,7 +429,7 @@ func run() error {
 		}
 		ceremony, err := ceremonies.Put(auth.Ceremony{Session: *data})
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey sign-in"})
+			ceremonyFailed(w, err, "could not start passkey sign-in")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ceremonyId": ceremony, "options": options})
@@ -524,7 +563,7 @@ func run() error {
 			}
 			ceremony, err := ceremonies.Put(auth.Ceremony{Session: *data, AccountID: account.ID})
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey registration"})
+				ceremonyFailed(w, err, "could not start passkey registration")
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"ceremonyId": ceremony, "options": options})
