@@ -42,11 +42,10 @@ services:
   backend:
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    environment:
-      OLLAMA_BASE_URL: http://host.docker.internal:11434
     build: ./backend
     environment:
       DATABASE_URL: postgres://payup:${POSTGRES_PASSWORD:-payup}@postgres:5432/payup?sslmode=disable
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
       PORT: "8080"
       APP_ENV: ${APP_ENV:-development}
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8081}
