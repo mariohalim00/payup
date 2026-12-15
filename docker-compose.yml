@@ -62,8 +62,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      ollama-pull:
-        condition: service_completed_successfully
+      # ollama-pull:
+      #   condition: service_completed_successfully
     restart: unless-stopped
 
   frontend:
