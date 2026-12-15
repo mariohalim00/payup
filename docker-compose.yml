@@ -15,31 +15,35 @@ services:
       timeout: 5s
       retries: 10
 
-  # Self-hosted vision-language model for receipt scanning. Not published to the
-  # host: only the backend reaches it over the compose network.
-  ollama:
-    image: ollama/ollama:latest
-    volumes:
-      - ollama-models:/root/.ollama
-    healthcheck:
-      test: ["CMD", "ollama", "list"]
-      interval: 5s
-      timeout: 10s
-      retries: 20
-    restart: unless-stopped
-
-  # One-shot: downloads the model into the ollama-models volume (a no-op once cached).
-  ollama-pull:
-    image: ollama/ollama:latest
-    entrypoint: ["ollama", "pull", "${OLLAMA_MODEL:-qwen2.5vl:3b}"]
-    environment:
-      OLLAMA_HOST: http://ollama:11434
-    depends_on:
-      ollama:
-        condition: service_healthy
-    restart: "no"
+#  # Self-hosted vision-language model for receipt scanning. Not published to the
+#  # host: only the backend reaches it over the compose network.
+#  ollama:
+#    image: ollama/ollama:latest
+#    volumes:
+#      - ollama-models:/root/.ollama
+#    healthcheck:
+#      test: ["CMD", "ollama", "list"]
+#      interval: 5s
+#      timeout: 10s
+#      retries: 20
+#    restart: unless-stopped
+#
+#  # One-shot: downloads the model into the ollama-models volume (a no-op once cached).
+#  ollama-pull:
+#    image: ollama/ollama:latest
+#    entrypoint: ["ollama", "pull", "${OLLAMA_MODEL:-qwen2.5vl:3b}"]
+#    environment:
+#      OLLAMA_HOST: http://ollama:11434
+#    depends_on:
+#      ollama:
+#        condition: service_healthy
+#    restart: "no"
 
   backend:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
     build: ./backend
     environment:
       DATABASE_URL: postgres://payup:${POSTGRES_PASSWORD:-payup}@postgres:5432/payup?sslmode=disable

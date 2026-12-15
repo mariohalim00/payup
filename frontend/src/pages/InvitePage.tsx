@@ -1,9 +1,8 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Link, useNavigate, useParams } from "@tanstack/react-router"
-import { ArrowLeft, Users } from "lucide-react"
 import { api } from "../api"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import { Logo } from "@/components/Logo"
 
 export default function InvitePage() {
   const { token } = useParams({ from: "/invite/$token" })
@@ -18,24 +17,22 @@ export default function InvitePage() {
   })
 
   return (
-    <main id="main-content" className="mx-auto flex min-h-dvh w-full max-w-xl flex-col justify-center px-4 py-10">
-      <Link to="/" className="mb-4 inline-flex min-h-11 items-center gap-2 text-sm text-muted-foreground">
-        <ArrowLeft aria-hidden="true" /> PayUp
-      </Link>
-      <Card>
-        <CardHeader>
-          <Users aria-hidden="true" className="size-6 text-muted-foreground" />
-          <CardTitle>Join a shared expense group</CardTitle>
-          <CardDescription>Accept this invitation to see the group’s expenses and balances.</CardDescription>
-        </CardHeader>
-        <CardContent className="flex flex-col gap-3">
-          {accept.error && <p role="alert" className="text-sm text-destructive">{accept.error.message}</p>}
-          <Button className="min-h-11" disabled={accept.isPending} onClick={() => accept.mutate()}>
-            {accept.isPending ? "Joining group…" : "Accept invitation"}
-          </Button>
-          <p className="text-sm text-muted-foreground">Invitations expire after seven days and can only be accepted once.</p>
-        </CardContent>
-      </Card>
+    <main id="main-content" className="mx-auto flex min-h-dvh w-full max-w-sm flex-col justify-center gap-8 px-4 py-10 text-center">
+      <div className="flex flex-col items-center gap-4">
+        <Logo withWordmark={false} className="size-12" />
+        <div>
+          <h1 className="text-3xl font-semibold tracking-tight">You’re invited to a group</h1>
+          <p className="mt-2 text-muted-foreground">Join to see the group’s expenses and balances, and pay up (or get paid).</p>
+        </div>
+      </div>
+      <div className="flex flex-col gap-3">
+        {accept.error && <p role="alert" className="text-sm text-destructive">{accept.error.message}</p>}
+        <Button size="lg" className="h-11" disabled={accept.isPending} onClick={() => accept.mutate()}>
+          {accept.isPending ? "Joining group…" : "Accept invitation"}
+        </Button>
+        <Link to="/" className="inline-flex min-h-11 items-center justify-center text-sm text-muted-foreground hover:text-foreground">Not now</Link>
+        <p className="text-sm text-muted-foreground">Invitations expire after seven days and can only be accepted once.</p>
+      </div>
     </main>
   )
 }

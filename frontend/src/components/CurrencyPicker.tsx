@@ -69,7 +69,7 @@ export function CurrencyPicker({ id, value, onChange, filter }: CurrencyPickerPr
         placeholder="Search currencies"
         autoComplete="off"
         showClear
-        className="w-full"
+        className="h-11 w-full"
       >
         <ComboboxContent>
           <ComboboxList>
