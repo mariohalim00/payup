@@ -670,6 +670,7 @@ func run() error {
 		})
 		r.Post("/api/v1/groups", func(w http.ResponseWriter, r *http.Request) {
 			var request createGroupRequest
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 				return
@@ -685,6 +686,9 @@ func run() error {
 		})
 	})
 
+	// shortcut: in-memory per-process caps; OCR and the VLM are CPU-heavy, so scans are limited globally and per account.
+	scanSlots := make(chan struct{}, 2)
+	scanLimiter := auth.NewLimiter(20, time.Hour)
 	receiptScanner := &receipt.Extractor{OllamaURL: os.Getenv("OLLAMA_URL"), Model: os.Getenv("OLLAMA_MODEL")}
 	r.Route("/api/v1/groups/{groupID}", func(r chi.Router) {
 		r.Use(auth.RequireSession(s))
@@ -744,6 +748,7 @@ func run() error {
 		r.Post("/expenses", func(w http.ResponseWriter, r *http.Request) {
 			groupID := chi.URLParam(r, "groupID")
 			var request createExpenseRequest
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 				return
@@ -827,6 +832,7 @@ func run() error {
 		})
 		r.Post("/settlements", func(w http.ResponseWriter, r *http.Request) {
 			var request createSettlementRequest
+			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 				return
@@ -885,6 +891,19 @@ func run() error {
 			writeJSON(w, http.StatusCreated, map[string]string{"inviteUrl": baseURL + "/invite/" + url.PathEscape(token)})
 		})
 		r.Post("/receipt-drafts", func(w http.ResponseWriter, r *http.Request) {
+			scanner, _ := auth.CurrentAccount(r.Context())
+			if scanLimiter.Blocked(scanner.ID) {
+				writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Too many receipt scans. Try again later."})
+				return
+			}
+			scanLimiter.Fail(scanner.ID)
+			select {
+			case scanSlots <- struct{}{}:
+				defer func() { <-scanSlots }()
+			default:
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "The receipt scanner is busy. Try again in a minute."})
+				return
+			}
 			r.Body = http.MaxBytesReader(w, r.Body, 8<<20+1)
 			file, header, err := r.FormFile("receipt")
 			if err != nil {
