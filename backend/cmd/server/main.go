@@ -21,6 +21,8 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
+	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/go-webauthn/webauthn/webauthn"
 	"payup/internal/auth"
 	"payup/internal/domain"
 	"payup/internal/logging"
@@ -298,6 +300,133 @@ func run() error {
 		setSessionCookie(w, session, int(sessionLifetime.Seconds()))
 		writeJSON(w, http.StatusCreated, account)
 	})
+	wa, err := auth.NewWebAuthn()
+	if err != nil {
+		slog.Error("invalid WebAuthn configuration", "error", err)
+		os.Exit(1)
+	}
+	ceremonies := auth.NewCeremonies()
+	startSession := func(w http.ResponseWriter, r *http.Request, accountID string) bool {
+		session, sessionHash, err := auth.NewToken()
+		if err == nil {
+			err = s.CreateSession(r.Context(), accountID, sessionHash, time.Now().Add(sessionLifetime))
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create session"})
+			return false
+		}
+		setSessionCookie(w, session, int(sessionLifetime.Seconds()))
+		return true
+	}
+	passkeyName := func() string { return "Passkey added " + time.Now().Format("2 Jan 2006") }
+
+	r.Post("/api/v1/auth/passkeys/signup/begin", func(w http.ResponseWriter, r *http.Request) {
+		var request signupRequest
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		email, err := auth.NormalizeEmail(request.Email)
+		name := strings.TrimSpace(request.Name)
+		if err != nil || name == "" || utf8.RuneCountInString(name) > 100 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "enter a name up to 100 characters and a valid email"})
+			return
+		}
+		if _, _, err := s.AccountWithPasswordHash(r.Context(), email); err == nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "An account with this email already exists. Sign in instead."})
+			return
+		}
+		accountID := id("account")
+		user := auth.PasskeyUser{ID: accountID, Name: name, Email: email}
+		options, data, err := wa.BeginRegistration(user, webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey signup"})
+			return
+		}
+		ceremony, err := ceremonies.Put(auth.Ceremony{Session: *data, AccountID: accountID, Name: name, Email: email})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey signup"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ceremonyId": ceremony, "options": options})
+	})
+	r.Post("/api/v1/auth/passkeys/signup/finish", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		ceremony, ok := ceremonies.Take(r.URL.Query().Get("ceremony"))
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "passkey request expired, try again"})
+			return
+		}
+		user := auth.PasskeyUser{ID: ceremony.AccountID, Name: ceremony.Name, Email: ceremony.Email}
+		credential, err := wa.FinishRegistration(user, ceremony.Session, r)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "could not verify passkey"})
+			return
+		}
+		session, sessionHash, err := auth.NewToken()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create account"})
+			return
+		}
+		account, err := s.CreateAccountWithPasskey(r.Context(), ceremony.AccountID, ceremony.Name, ceremony.Email, passkeyName(), *credential, sessionHash, time.Now().Add(sessionLifetime))
+		if errors.Is(err, store.ErrEmailTaken) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "An account with this email already exists. Sign in instead."})
+			return
+		}
+		if err != nil {
+			slog.Error("could not create account", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create account"})
+			return
+		}
+		setSessionCookie(w, session, int(sessionLifetime.Seconds()))
+		writeJSON(w, http.StatusCreated, account)
+	})
+	r.Post("/api/v1/auth/passkeys/login/begin", func(w http.ResponseWriter, r *http.Request) {
+		options, data, err := wa.BeginDiscoverableLogin()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey sign-in"})
+			return
+		}
+		ceremony, err := ceremonies.Put(auth.Ceremony{Session: *data})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey sign-in"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ceremonyId": ceremony, "options": options})
+	})
+	r.Post("/api/v1/auth/passkeys/login/finish", func(w http.ResponseWriter, r *http.Request) {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		ceremony, ok := ceremonies.Take(r.URL.Query().Get("ceremony"))
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "passkey request expired, try again"})
+			return
+		}
+		user, credential, err := wa.FinishPasskeyLogin(func(_, userHandle []byte) (webauthn.User, error) {
+			account, err := s.GetAccount(r.Context(), string(userHandle))
+			if err != nil {
+				return nil, err
+			}
+			credentials, err := s.PasskeyCredentials(r.Context(), account.ID)
+			return auth.PasskeyUser{ID: account.ID, Name: account.Name, Email: account.Email, Credentials: credentials}, err
+		}, ceremony.Session, r)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Passkey sign-in failed."})
+			return
+		}
+		if err := s.TouchPasskey(r.Context(), *credential); err != nil {
+			slog.Error("could not update passkey", "error", err)
+		}
+		if !startSession(w, r, string(user.WebAuthnID())) {
+			return
+		}
+		account, err := s.GetAccount(r.Context(), string(user.WebAuthnID()))
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load account"})
+			return
+		}
+		writeJSON(w, http.StatusOK, account)
+	})
 	r.Post("/api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
 		var request loginRequest
 		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
@@ -366,6 +495,78 @@ func run() error {
 				return
 			}
 			writeJSON(w, http.StatusOK, account)
+		})
+		r.Get("/api/v1/auth/passkeys", func(w http.ResponseWriter, r *http.Request) {
+			account, _ := auth.CurrentAccount(r.Context())
+			passkeys, err := s.ListPasskeys(r.Context(), account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load passkeys"})
+				return
+			}
+			writeJSON(w, http.StatusOK, passkeys)
+		})
+		r.Post("/api/v1/auth/passkeys/register/begin", func(w http.ResponseWriter, r *http.Request) {
+			account, _ := auth.CurrentAccount(r.Context())
+			credentials, err := s.PasskeyCredentials(r.Context(), account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey registration"})
+				return
+			}
+			exclusions := make([]protocol.CredentialDescriptor, 0, len(credentials))
+			for i := range credentials {
+				exclusions = append(exclusions, credentials[i].Descriptor())
+			}
+			user := auth.PasskeyUser{ID: account.ID, Name: account.Name, Email: account.Email, Credentials: credentials}
+			options, data, err := wa.BeginRegistration(user, webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired), webauthn.WithExclusions(exclusions))
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey registration"})
+				return
+			}
+			ceremony, err := ceremonies.Put(auth.Ceremony{Session: *data, AccountID: account.ID})
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey registration"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ceremonyId": ceremony, "options": options})
+		})
+		r.Post("/api/v1/auth/passkeys/register/finish", func(w http.ResponseWriter, r *http.Request) {
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+			account, _ := auth.CurrentAccount(r.Context())
+			ceremony, ok := ceremonies.Take(r.URL.Query().Get("ceremony"))
+			if !ok || ceremony.AccountID != account.ID {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "passkey request expired, try again"})
+				return
+			}
+			credentials, err := s.PasskeyCredentials(r.Context(), account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save passkey"})
+				return
+			}
+			user := auth.PasskeyUser{ID: account.ID, Name: account.Name, Email: account.Email, Credentials: credentials}
+			credential, err := wa.FinishRegistration(user, ceremony.Session, r)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "could not verify passkey"})
+				return
+			}
+			if err := s.AddPasskey(r.Context(), account.ID, passkeyName(), *credential); err != nil {
+				slog.Error("could not save passkey", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not save passkey"})
+				return
+			}
+			writeJSON(w, http.StatusCreated, map[string]string{"status": "passkey_added"})
+		})
+		r.Delete("/api/v1/auth/passkeys/{passkeyID}", func(w http.ResponseWriter, r *http.Request) {
+			account, _ := auth.CurrentAccount(r.Context())
+			deleted, err := s.DeletePasskey(r.Context(), account.ID, chi.URLParam(r, "passkeyID"))
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not remove passkey"})
+				return
+			}
+			if !deleted {
+				writeJSON(w, http.StatusNotFound, map[string]string{"error": "passkey not found"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 		})
 		r.Put("/api/v1/auth/password", func(w http.ResponseWriter, r *http.Request) {
 			var request setPasswordRequest

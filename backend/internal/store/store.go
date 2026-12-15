@@ -2,13 +2,16 @@ package store
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/go-webauthn/webauthn/webauthn"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"payup/internal/domain"
 )
@@ -1058,13 +1061,17 @@ func (s *Store) ConsumeMagicLink(ctx context.Context, tokenHash, sessionHash str
 	}
 	var wasVerified bool
 	if err := tx.QueryRow(ctx, `
-		SELECT email_verified_at IS NOT NULL, password_hash IS NOT NULL
+		SELECT email_verified_at IS NOT NULL,
+			password_hash IS NOT NULL OR EXISTS(SELECT 1 FROM passkeys WHERE account_id=accounts.id)
 		FROM accounts WHERE id=$1 FOR UPDATE
 	`, account.ID).Scan(&wasVerified, &credentialsReset); err != nil {
 		return Account{}, false, err
 	}
 	if !wasVerified {
 		if _, err := tx.Exec(ctx, `UPDATE accounts SET email_verified_at=NOW(), password_hash=NULL WHERE id=$1`, account.ID); err != nil {
+			return Account{}, false, err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM passkeys WHERE account_id=$1`, account.ID); err != nil {
 			return Account{}, false, err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE sessions SET revoked_at=NOW() WHERE account_id=$1 AND revoked_at IS NULL`, account.ID); err != nil {
@@ -1182,6 +1189,110 @@ func (s *Store) GetAccount(ctx context.Context, memberID string) (Account, error
 		SELECT `+accountColumns+` FROM accounts WHERE id=$1
 	`, memberID).Scan(account.scanDest()...)
 	return account, err
+}
+
+type Passkey struct {
+	ID         string     `json:"id"` // base64url credential ID
+	Name       string     `json:"name"`
+	CreatedAt  time.Time  `json:"createdAt"`
+	LastUsedAt *time.Time `json:"lastUsedAt"`
+}
+
+// CreateAccountWithPasskey creates an unverified account, its first passkey and a session.
+func (s *Store) CreateAccountWithPasskey(ctx context.Context, id, name, email, passkeyName string, credential webauthn.Credential, sessionHash string, sessionExpires time.Time) (Account, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Account{}, err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `INSERT INTO accounts(id,name,email) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, id, name, email)
+	if err != nil {
+		return Account{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return Account{}, ErrEmailTaken
+	}
+	if err := insertPasskey(ctx, tx, id, passkeyName, credential); err != nil {
+		return Account{}, err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO sessions(token_hash,account_id,expires_at) VALUES($1,$2,$3)`, sessionHash, id, sessionExpires); err != nil {
+		return Account{}, err
+	}
+	return Account{ID: id, Name: name, Email: email}, tx.Commit(ctx)
+}
+
+func insertPasskey(ctx context.Context, q interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}, accountID, name string, credential webauthn.Credential) error {
+	raw, err := json.Marshal(credential)
+	if err != nil {
+		return err
+	}
+	_, err = q.Exec(ctx, `INSERT INTO passkeys(id,account_id,name,credential) VALUES($1,$2,$3,$4)`, credential.ID, accountID, name, raw)
+	return err
+}
+
+func (s *Store) AddPasskey(ctx context.Context, accountID, name string, credential webauthn.Credential) error {
+	return insertPasskey(ctx, s.Pool, accountID, name, credential)
+}
+
+func (s *Store) PasskeyCredentials(ctx context.Context, accountID string) ([]webauthn.Credential, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT credential FROM passkeys WHERE account_id=$1 ORDER BY created_at`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var credentials []webauthn.Credential
+	for rows.Next() {
+		var raw []byte
+		var credential webauthn.Credential
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(raw, &credential); err != nil {
+			return nil, err
+		}
+		credentials = append(credentials, credential)
+	}
+	return credentials, rows.Err()
+}
+
+func (s *Store) ListPasskeys(ctx context.Context, accountID string) ([]Passkey, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT id,name,created_at,last_used_at FROM passkeys WHERE account_id=$1 ORDER BY created_at`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	passkeys := []Passkey{}
+	for rows.Next() {
+		var raw []byte
+		var passkey Passkey
+		if err := rows.Scan(&raw, &passkey.Name, &passkey.CreatedAt, &passkey.LastUsedAt); err != nil {
+			return nil, err
+		}
+		passkey.ID = base64.RawURLEncoding.EncodeToString(raw)
+		passkeys = append(passkeys, passkey)
+	}
+	return passkeys, rows.Err()
+}
+
+// TouchPasskey saves the updated credential (sign count) and last-used time after a login.
+func (s *Store) TouchPasskey(ctx context.Context, credential webauthn.Credential) error {
+	raw, err := json.Marshal(credential)
+	if err != nil {
+		return err
+	}
+	_, err = s.Pool.Exec(ctx, `UPDATE passkeys SET credential=$2, last_used_at=NOW() WHERE id=$1`, credential.ID, raw)
+	return err
+}
+
+func (s *Store) DeletePasskey(ctx context.Context, accountID, encodedID string) (bool, error) {
+	id, err := base64.RawURLEncoding.DecodeString(encodedID)
+	if err != nil {
+		return false, nil
+	}
+	tag, err := s.Pool.Exec(ctx, `DELETE FROM passkeys WHERE id=$1 AND account_id=$2`, id, accountID)
+	return tag.RowsAffected() > 0, err
 }
 
 func (s *Store) Close() {

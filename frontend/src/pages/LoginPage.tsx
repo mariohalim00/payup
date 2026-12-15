@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { ArrowRight, Check } from "lucide-react"
+import { ArrowRight, Check, KeyRound } from "lucide-react"
 import { api } from "../api"
+import { createPasskey, getPasskey, passkeyErrorMessage, passkeysSupported } from "../passkeys"
 import { Button } from "@/components/ui/button"
 import { Logo } from "@/components/Logo"
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
@@ -18,6 +19,7 @@ export default function LoginPage({ returnTo = "/" }: { returnTo?: string }) {
   const [name, setName] = useState("")
   const [email, setEmail] = useState("")
   const [password, setPassword] = useState("")
+  const [usePassword, setUsePassword] = useState(false)
   const [developmentLink, setDevelopmentLink] = useState("")
   const [linkSent, setLinkSent] = useState(false)
   const [error, setError] = useState("")
@@ -44,6 +46,22 @@ export default function LoginPage({ returnTo = "/" }: { returnTo?: string }) {
     onError: (mutationError: Error) => setError(mutationError.message),
   })
 
+  const passkeyAuth = useMutation({
+    mutationFn: async () => {
+      if (mode === "signup") {
+        const ceremony = await api.beginPasskeySignup({ name, email })
+        return api.finishPasskeySignup(ceremony.ceremonyId, await createPasskey(ceremony))
+      }
+      const ceremony = await api.beginPasskeyLogin()
+      return api.finishPasskeyLogin(ceremony.ceremonyId, await getPasskey(ceremony))
+    },
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["account"] })
+      window.location.assign(next)
+    },
+    onError: (mutationError: unknown) => setError(passkeyErrorMessage(mutationError)),
+  })
+
   useEffect(() => {
     if (!token || verificationStarted.current) return
     verificationStarted.current = true
@@ -58,7 +76,8 @@ export default function LoginPage({ returnTo = "/" }: { returnTo?: string }) {
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     setError("")
-    passwordAuth.mutate()
+    if (signup && !usePassword) passkeyAuth.mutate()
+    else passwordAuth.mutate()
   }
 
   function requestSignInLink() {
@@ -72,10 +91,14 @@ export default function LoginPage({ returnTo = "/" }: { returnTo?: string }) {
 
   function switchMode() {
     setMode(mode === "signin" ? "signup" : "signin")
+    setUsePassword(false)
     setError("")
   }
 
   const signup = mode === "signup"
+  const passkeys = passkeysSupported()
+  const showPassword = !signup || usePassword || !passkeys
+  const busy = passwordAuth.isPending || passkeyAuth.isPending
 
   return (
     <main id="main-content" className="mx-auto flex min-h-dvh w-full max-w-sm flex-col justify-center gap-8 px-4 py-10">
@@ -90,6 +113,11 @@ export default function LoginPage({ returnTo = "/" }: { returnTo?: string }) {
         <p role="status" className="text-center text-sm text-muted-foreground">Verifying your sign-in link…</p>
       ) : (
         <div className="flex flex-col gap-6">
+          {!signup && passkeys && (
+            <Button type="button" size="lg" className="h-11 w-full" disabled={busy} onClick={() => { setError(""); passkeyAuth.mutate() }}>
+              <KeyRound data-icon="inline-start" />{passkeyAuth.isPending ? "Waiting for passkey…" : "Sign in with passkey"}
+            </Button>
+          )}
           <form onSubmit={submit} aria-labelledby="sign-in-title">
             <FieldGroup>
               {signup && (
@@ -112,27 +140,36 @@ export default function LoginPage({ returnTo = "/" }: { returnTo?: string }) {
                   className="h-11"
                 />
               </Field>
-              <Field>
-                <FieldLabel htmlFor="sign-in-password">Password</FieldLabel>
-                <Input
-                  id="sign-in-password"
-                  name="password"
-                  type="password"
-                  autoComplete={signup ? "new-password" : "current-password"}
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  required
-                  minLength={signup ? 15 : undefined}
-                  maxLength={signup ? 128 : undefined}
-                  aria-describedby={signup ? "password-hint" : undefined}
-                  className="h-11"
-                />
-                {signup && <FieldDescription id="password-hint">At least 15 characters. A passphrase of a few random words works well.</FieldDescription>}
-              </Field>
+              {showPassword && (
+                <Field>
+                  <FieldLabel htmlFor="sign-in-password">Password</FieldLabel>
+                  <Input
+                    id="sign-in-password"
+                    name="password"
+                    type="password"
+                    autoComplete={signup ? "new-password" : "current-password"}
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    required
+                    minLength={signup ? 15 : undefined}
+                    maxLength={signup ? 128 : undefined}
+                    aria-describedby={signup ? "password-hint" : undefined}
+                    className="h-11"
+                  />
+                  {signup && <FieldDescription id="password-hint">At least 15 characters. A passphrase of a few random words works well.</FieldDescription>}
+                </Field>
+              )}
               {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-              <Button type="submit" size="lg" className="h-11 w-full" disabled={passwordAuth.isPending}>
-                {passwordAuth.isPending ? (signup ? "Creating account…" : "Signing in…") : signup ? "Create account" : "Sign in"}
+              <Button type="submit" size="lg" variant={signup && !showPassword ? "default" : "secondary"} className="h-11 w-full" disabled={busy}>
+                {signup && !showPassword
+                  ? <><KeyRound data-icon="inline-start" />{passkeyAuth.isPending ? "Waiting for passkey…" : "Create passkey"}</>
+                  : passwordAuth.isPending ? (signup ? "Creating account…" : "Signing in…") : signup ? "Create account" : "Sign in"}
               </Button>
+              {signup && passkeys && (
+                <button type="button" onClick={() => { setUsePassword(!usePassword); setError("") }} className="min-h-11 self-center text-sm font-medium text-muted-foreground underline underline-offset-4 hover:text-foreground">
+                  {usePassword ? "Use a passkey instead" : "Use a password instead"}
+                </button>
+              )}
               {!signup && (
                 <button type="button" onClick={requestSignInLink} className="min-h-11 self-center text-sm font-medium text-muted-foreground underline underline-offset-4 hover:text-foreground">
                   Forgot password?

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"payup/internal/migrate"
+
+	"github.com/go-webauthn/webauthn/webauthn"
 )
 
 // newTestStore needs a disposable Postgres in TEST_DATABASE_URL; skipped otherwise.
@@ -89,5 +91,30 @@ func TestMagicLinkResetsCredentialsOfUnverifiedAccountOnly(t *testing.T) {
 	}
 	if _, err := s.AccountForSession(ctx, "sess-new"+u); err != nil {
 		t.Fatal("verified account sessions must survive")
+	}
+}
+
+func TestMagicLinkDeletesPasskeysOfUnverifiedAccount(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	exp := time.Now().Add(time.Hour)
+	u := uniq()
+	email := "pk" + u + "@example.com"
+	credential := webauthn.Credential{ID: []byte("cred-" + u), PublicKey: []byte("key")}
+	if _, err := s.CreateAccountWithPasskey(ctx, "account-pk"+u, "A", email, "Passkey", credential, "sess-pk"+u, exp); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := s.ListPasskeys(ctx, "account-pk"+u); err != nil || len(list) != 1 {
+		t.Fatalf("list=%v err=%v", list, err)
+	}
+	if _, err := s.RequestMagicLink(ctx, email, "tok-pk-"+u+"-0123456789abcdef", exp); err != nil {
+		t.Fatal(err)
+	}
+	_, reset, err := s.ConsumeMagicLink(ctx, "tok-pk-"+u+"-0123456789abcdef", "sess-pk2"+u, exp)
+	if err != nil || !reset {
+		t.Fatalf("reset=%v err=%v", reset, err)
+	}
+	if list, _ := s.ListPasskeys(ctx, "account-pk"+u); len(list) != 0 {
+		t.Fatalf("passkeys should be deleted, got %v", list)
 	}
 }

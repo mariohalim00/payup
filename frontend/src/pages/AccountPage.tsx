@@ -1,9 +1,11 @@
 import { useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link } from "@tanstack/react-router"
-import { Check, LogOut } from "lucide-react"
-import { api } from "../api"
+import { Check, KeyRound, LogOut, Trash2 } from "lucide-react"
+import { api, type Passkey } from "../api"
+import { createPasskey, passkeyErrorMessage, passkeysSupported } from "../passkeys"
 import { safeReturnTo } from "./LoginPage"
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field"
@@ -68,6 +70,81 @@ function PasswordSection({ hasPassword }: { hasPassword: boolean }) {
   )
 }
 
+function PasskeySection({ hasPassword }: { hasPassword: boolean }) {
+  const queryClient = useQueryClient()
+  const passkeys = useQuery({ queryKey: ["passkeys"], queryFn: api.passkeys })
+  const [error, setError] = useState("")
+  const [toRemove, setToRemove] = useState<Passkey | null>(null)
+  const add = useMutation({
+    mutationFn: async () => {
+      const ceremony = await api.beginPasskeyRegistration()
+      return api.finishPasskeyRegistration(ceremony.ceremonyId, await createPasskey(ceremony))
+    },
+    onSuccess: () => {
+      setError("")
+      return queryClient.invalidateQueries({ queryKey: ["passkeys"] })
+    },
+    onError: (mutationError: unknown) => setError(passkeyErrorMessage(mutationError)),
+  })
+  const remove = useMutation({
+    mutationFn: (id: string) => api.deletePasskey(id),
+    onSuccess: () => {
+      setToRemove(null)
+      return queryClient.invalidateQueries({ queryKey: ["passkeys"] })
+    },
+    onError: (mutationError: Error) => {
+      setToRemove(null)
+      setError(mutationError.message)
+    },
+  })
+  const list = passkeys.data ?? []
+  const lastMethod = !hasPassword && list.length === 1
+
+  return (
+    <section aria-labelledby="passkeys-heading" className="rounded-2xl border border-border bg-card p-4">
+      <h2 id="passkeys-heading" className="text-lg font-semibold">Passkeys</h2>
+      <p className="mt-1 text-sm text-muted-foreground">Sign in with your fingerprint, face or device PIN. No password to remember.</p>
+      {list.length > 0 && (
+        <ul className="mt-4 flex flex-col gap-2">
+          {list.map((passkey) => (
+            <li key={passkey.id} className="flex items-center justify-between gap-3 rounded-xl border border-border p-3">
+              <div className="min-w-0">
+                <p className="truncate font-medium">{passkey.name}</p>
+                <p className="text-sm text-muted-foreground">{passkey.lastUsedAt ? `Last used ${new Date(passkey.lastUsedAt).toLocaleDateString()}` : "Never used"}</p>
+              </div>
+              <Button variant="ghost" className="min-h-11" aria-label={`Remove ${passkey.name}`} onClick={() => setToRemove(passkey)}><Trash2 data-icon="inline-start" />Remove</Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {error && <p role="alert" className="mt-3 text-sm text-destructive">{error}</p>}
+      {passkeysSupported() ? (
+        <Button className="mt-4 min-h-11" disabled={add.isPending} onClick={() => { setError(""); add.mutate() }}>
+          <KeyRound data-icon="inline-start" />{add.isPending ? "Waiting for passkey…" : "Add a passkey"}
+        </Button>
+      ) : (
+        <p className="mt-4 text-sm text-muted-foreground">This browser does not support passkeys.</p>
+      )}
+      <AlertDialog open={toRemove !== null} onOpenChange={(open) => { if (!open) setToRemove(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove this passkey?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {lastMethod
+                ? "This is your only password or passkey. If you remove it you may be locked out until you can sign in with an emailed link, and that depends on email delivery working."
+                : "You will no longer be able to sign in with it."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep passkey</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={() => toRemove && remove.mutate(toRemove.id)}>Remove passkey</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </section>
+  )
+}
+
 export default function AccountPage() {
   const queryClient = useQueryClient()
   const account = useQuery({ queryKey: ["account"], queryFn: api.me, retry: false })
@@ -111,6 +188,7 @@ export default function AccountPage() {
             )}
           </section>
           <PasswordSection key={String(account.data.hasPassword)} hasPassword={account.data.hasPassword} />
+          <PasskeySection hasPassword={account.data.hasPassword} />
         </div>
       )}
     </main>
