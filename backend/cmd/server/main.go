@@ -119,6 +119,18 @@ func setSessionCookie(w http.ResponseWriter, value string, maxAge int) {
 	})
 }
 
+// validateSignup returns the trimmed name and normalized email, or an error safe to show the user.
+func validateSignup(request signupRequest) (name, email string, err error) {
+	if email, err = auth.NormalizeEmail(request.Email); err != nil {
+		return "", "", err
+	}
+	name = strings.TrimSpace(request.Name)
+	if name == "" || utf8.RuneCountInString(name) > 100 {
+		return "", "", errors.New("enter a name up to 100 characters")
+	}
+	return name, email, nil
+}
+
 func ceremonyFailed(w http.ResponseWriter, err error, message string) {
 	if errors.Is(err, auth.ErrTooManyCeremonies) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Too many sign-in attempts in progress. Try again shortly."})
@@ -303,14 +315,9 @@ func run() error {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 			return
 		}
-		email, err := auth.NormalizeEmail(request.Email)
+		name, email, err := validateSignup(request)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		name := strings.TrimSpace(request.Name)
-		if name == "" || utf8.RuneCountInString(name) > 100 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "enter a name up to 100 characters"})
 			return
 		}
 		if err := auth.ValidatePassword(request.Password); err != nil {
@@ -366,10 +373,9 @@ func run() error {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 			return
 		}
-		email, err := auth.NormalizeEmail(request.Email)
-		name := strings.TrimSpace(request.Name)
-		if err != nil || name == "" || utf8.RuneCountInString(name) > 100 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "enter a name up to 100 characters and a valid email"})
+		name, email, err := validateSignup(request)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		if _, _, err := s.AccountWithPasswordHash(r.Context(), email); err == nil {
@@ -503,15 +509,9 @@ func run() error {
 				}
 			}
 		}
-		session, sessionHash, err := auth.NewToken()
-		if err == nil {
-			err = s.CreateSession(r.Context(), account.ID, sessionHash, time.Now().Add(sessionLifetime))
-		}
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create session"})
+		if !startSession(w, r, account.ID) {
 			return
 		}
-		setSessionCookie(w, session, int(sessionLifetime.Seconds()))
 		writeJSON(w, http.StatusOK, account)
 	})
 	r.Post("/api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
