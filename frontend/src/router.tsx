@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query"
 import App from "./App"
 import { api } from "./api"
 import GroupPage from "./pages/GroupPage"
+import AccountPage from "./pages/AccountPage"
 import DocsPage from "./pages/DocsPage"
 import InvitePage from "./pages/InvitePage"
 import LoginPage from "./pages/LoginPage"
@@ -70,13 +71,19 @@ const inviteRoute = createRoute({
   component: InvitePage,
 })
 
+const accountRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: "/account",
+  component: AccountPage,
+})
+
 const docsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/docs",
   component: DocsPage,
 })
 
-export const routeTree = rootRoute.addChildren([indexRoute, groupRoute, loginRoute, inviteRoute, docsRoute])
+export const routeTree = rootRoute.addChildren([indexRoute, groupRoute, loginRoute, inviteRoute, accountRoute, docsRoute])
 export const router = createRouter({ routeTree })
 
 declare module "@tanstack/react-router" {

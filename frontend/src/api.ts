@@ -2,7 +2,18 @@ export type Account = {
   id: string
   name: string
   email: string
+  emailVerified: boolean
+  hasPassword: boolean
 }
+
+export type Passkey = {
+  id: string
+  name: string
+  createdAt: string
+  lastUsedAt: string | null
+}
+
+export type Ceremony = { ceremonyId: string; options: { publicKey: Record<string, unknown> } }
 
 export type Member = {
   id: string
@@ -130,10 +141,28 @@ export const api = {
       body: JSON.stringify({ email, returnTo }),
     }),
   verifyMagicLink: (token: string) =>
-    request<{ status: string }>("/api/v1/auth/verify", {
+    request<{ status: string; credentialsReset: boolean }>("/api/v1/auth/verify", {
       method: "POST",
       body: JSON.stringify({ token }),
     }),
+  signup: (body: { name: string; email: string; password: string }) =>
+    request<Account>("/api/v1/auth/signup", { method: "POST", body: JSON.stringify(body) }),
+  login: (body: { email: string; password: string }) =>
+    request<Account>("/api/v1/auth/login", { method: "POST", body: JSON.stringify(body) }),
+  setPassword: (body: { currentPassword?: string; newPassword: string }) =>
+    request<{ status: string }>("/api/v1/auth/password", { method: "PUT", body: JSON.stringify(body) }),
+  passkeys: () => request<Passkey[]>("/api/v1/auth/passkeys"),
+  beginPasskeySignup: (body: { name: string; email: string }) =>
+    request<Ceremony>("/api/v1/auth/passkeys/signup/begin", { method: "POST", body: JSON.stringify(body) }),
+  finishPasskeySignup: (ceremonyId: string, credential: unknown) =>
+    request<Account>(`/api/v1/auth/passkeys/signup/finish?ceremony=${encodeURIComponent(ceremonyId)}`, { method: "POST", body: JSON.stringify(credential) }),
+  beginPasskeyLogin: () => request<Ceremony>("/api/v1/auth/passkeys/login/begin", { method: "POST" }),
+  finishPasskeyLogin: (ceremonyId: string, credential: unknown) =>
+    request<Account>(`/api/v1/auth/passkeys/login/finish?ceremony=${encodeURIComponent(ceremonyId)}`, { method: "POST", body: JSON.stringify(credential) }),
+  beginPasskeyRegistration: () => request<Ceremony>("/api/v1/auth/passkeys/register/begin", { method: "POST" }),
+  finishPasskeyRegistration: (ceremonyId: string, credential: unknown) =>
+    request<{ status: string }>(`/api/v1/auth/passkeys/register/finish?ceremony=${encodeURIComponent(ceremonyId)}`, { method: "POST", body: JSON.stringify(credential) }),
+  deletePasskey: (id: string) => request<{ status: string }>(`/api/v1/auth/passkeys/${encodeURIComponent(id)}`, { method: "DELETE" }),
   logout: () => request<{ status: string }>("/api/v1/auth/logout", { method: "POST" }),
   groups: () => request<Group[]>("/api/v1/groups"),
   createGroup: (body: { name: string; currency: string; memberNames: string[] }) =>

@@ -53,6 +53,7 @@ function App() {
         <Link to="/" className="inline-flex min-h-11 items-center"><Logo /></Link>
         <div className="flex items-center gap-1">
           <Link to="/docs" className="inline-flex min-h-11 items-center rounded-md px-3 text-sm font-medium text-muted-foreground hover:text-foreground">API docs</Link>
+          <Link to="/account" className="inline-flex min-h-11 items-center rounded-md px-3 text-sm font-medium text-muted-foreground hover:text-foreground">Account</Link>
           <Button
             variant="ghost"
             className="min-h-11"
