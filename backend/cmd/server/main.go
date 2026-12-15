@@ -23,6 +23,8 @@ import (
 	"github.com/go-chi/cors"
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"payup/internal/auth"
 	"payup/internal/domain"
 	"payup/internal/logging"
@@ -119,7 +121,47 @@ func setSessionCookie(w http.ResponseWriter, value string, maxAge int) {
 	})
 }
 
+// validateSignup returns the trimmed name and normalized email, or an error safe to show the user.
+func validateSignup(request signupRequest) (name, email string, err error) {
+	if email, err = auth.NormalizeEmail(request.Email); err != nil {
+		return "", "", err
+	}
+	name = strings.TrimSpace(request.Name)
+	if name == "" || utf8.RuneCountInString(name) > 100 {
+		return "", "", errors.New("enter a name up to 100 characters")
+	}
+	return name, email, nil
+}
+
+// storeFailure writes a store error to the client; raw database errors are logged and replaced by a generic message.
+func storeFailure(w http.ResponseWriter, status int, err error) {
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		slog.Error("store lookup found no rows", "error", err)
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+	case errors.As(err, &pgErr):
+		slog.Error("database error", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "request could not be completed"})
+	default:
+		writeJSON(w, status, map[string]string{"error": err.Error()})
+	}
+}
+
+func ceremonyFailed(w http.ResponseWriter, err error, message string) {
+	if errors.Is(err, auth.ErrTooManyCeremonies) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Too many sign-in attempts in progress. Try again shortly."})
+		return
+	}
+	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": message})
+}
+
+// clientIP returns the address appended by the trusted proxy, since leftmost X-Forwarded-For entries are client-controlled.
+// shortcut: assumes exactly one trusted proxy (Traefik) in front; revisit if another proxy layer is added.
 func clientIP(r *http.Request) string {
+	if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
+		return strings.TrimSpace(forwarded[strings.LastIndex(forwarded, ",")+1:])
+	}
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
 	}
@@ -153,10 +195,23 @@ func run() error {
 
 	// shortcut: in-memory, resets on restart and not shared across instances; move to Postgres if scaling out.
 	loginLimiter := auth.NewLimiter(5, 15*time.Minute)
+	signupLimiter := auth.NewLimiter(10, time.Hour)
+	magicEmailLimiter := auth.NewLimiter(5, 15*time.Minute)
+	magicIPLimiter := auth.NewLimiter(20, 15*time.Minute)
+
+	// signupBlocked counts every account-creation attempt per IP and reports whether the IP is over its limit.
+	signupBlocked := func(w http.ResponseWriter, r *http.Request) bool {
+		key := "ip:" + clientIP(r)
+		if signupLimiter.Blocked(key) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": tooManyAttempts})
+			return true
+		}
+		signupLimiter.Fail(key)
+		return false
+	}
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
 	r.Use(requestLogger(slog.Default()))
 	r.Use(middleware.Recoverer)
 	allowedOrigins := strings.Fields(os.Getenv("ALLOWED_ORIGINS"))
@@ -193,7 +248,7 @@ func run() error {
 	})
 	r.Get("/docs", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PayUp API Reference</title><style>body{margin:0}</style></head><body><div id="app"></div><script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.88.0"></script><script>Scalar.createApiReference("#app", { url: "/api/openapi.yaml" })</script></body></html>`)
+		_, _ = io.WriteString(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PayUp API Reference</title><style>body{margin:0}</style></head><body><div id="app"></div><script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.88.0" integrity="sha384-EqxZbpc6fWzLoOtNJjm24j61zNQ6Rx5036TDFn84mI+ScgpUOYBghjuYMGddOviy" crossorigin="anonymous"></script><script>Scalar.createApiReference("#app", { url: "/api/openapi.yaml" })</script></body></html>`)
 	})
 
 	r.Post("/api/v1/auth/magic-links", func(w http.ResponseWriter, r *http.Request) {
@@ -208,6 +263,13 @@ func run() error {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		emailKey, ipKey := "email:"+email, "ip:"+clientIP(r)
+		if magicEmailLimiter.Blocked(emailKey) || magicIPLimiter.Blocked(ipKey) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": tooManyAttempts})
+			return
+		}
+		magicEmailLimiter.Fail(emailKey)
+		magicIPLimiter.Fail(ipKey)
 		token, tokenHash, err := auth.NewToken()
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create sign-in link"})
@@ -261,20 +323,18 @@ func run() error {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "authenticated", "credentialsReset": credentialsReset})
 	})
 	r.Post("/api/v1/auth/signup", func(w http.ResponseWriter, r *http.Request) {
+		if signupBlocked(w, r) {
+			return
+		}
 		var request signupRequest
 		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 			return
 		}
-		email, err := auth.NormalizeEmail(request.Email)
+		name, email, err := validateSignup(request)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-		name := strings.TrimSpace(request.Name)
-		if name == "" || utf8.RuneCountInString(name) > 100 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "enter a name up to 100 characters"})
 			return
 		}
 		if err := auth.ValidatePassword(request.Password); err != nil {
@@ -321,16 +381,18 @@ func run() error {
 	passkeyName := func() string { return "Passkey added " + time.Now().Format("2 Jan 2006") }
 
 	r.Post("/api/v1/auth/passkeys/signup/begin", func(w http.ResponseWriter, r *http.Request) {
+		if signupBlocked(w, r) {
+			return
+		}
 		var request signupRequest
 		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 			return
 		}
-		email, err := auth.NormalizeEmail(request.Email)
-		name := strings.TrimSpace(request.Name)
-		if err != nil || name == "" || utf8.RuneCountInString(name) > 100 {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "enter a name up to 100 characters and a valid email"})
+		name, email, err := validateSignup(request)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		if _, _, err := s.AccountWithPasswordHash(r.Context(), email); err == nil {
@@ -346,7 +408,7 @@ func run() error {
 		}
 		ceremony, err := ceremonies.Put(auth.Ceremony{Session: *data, AccountID: accountID, Name: name, Email: email})
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey signup"})
+			ceremonyFailed(w, err, "could not start passkey signup")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ceremonyId": ceremony, "options": options})
@@ -390,7 +452,7 @@ func run() error {
 		}
 		ceremony, err := ceremonies.Put(auth.Ceremony{Session: *data})
 		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey sign-in"})
+			ceremonyFailed(w, err, "could not start passkey sign-in")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ceremonyId": ceremony, "options": options})
@@ -464,15 +526,9 @@ func run() error {
 				}
 			}
 		}
-		session, sessionHash, err := auth.NewToken()
-		if err == nil {
-			err = s.CreateSession(r.Context(), account.ID, sessionHash, time.Now().Add(sessionLifetime))
-		}
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create session"})
+		if !startSession(w, r, account.ID) {
 			return
 		}
-		setSessionCookie(w, session, int(sessionLifetime.Seconds()))
 		writeJSON(w, http.StatusOK, account)
 	})
 	r.Post("/api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
@@ -524,7 +580,7 @@ func run() error {
 			}
 			ceremony, err := ceremonies.Put(auth.Ceremony{Session: *data, AccountID: account.ID})
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not start passkey registration"})
+				ceremonyFailed(w, err, "could not start passkey registration")
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"ceremonyId": ceremony, "options": options})
@@ -615,7 +671,7 @@ func run() error {
 			account, _ := auth.CurrentAccount(r.Context())
 			group, err := s.AcceptInvite(r.Context(), auth.HashToken(chi.URLParam(r, "token")), account, id("member"))
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusBadRequest, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, group)
@@ -624,13 +680,15 @@ func run() error {
 			account, _ := auth.CurrentAccount(r.Context())
 			groups, err := s.ListGroups(r.Context(), account.ID)
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				slog.Error("could not load groups", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load groups"})
 				return
 			}
 			writeJSON(w, http.StatusOK, groups)
 		})
 		r.Post("/api/v1/groups", func(w http.ResponseWriter, r *http.Request) {
 			var request createGroupRequest
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 				return
@@ -639,13 +697,16 @@ func run() error {
 			account, _ := auth.CurrentAccount(r.Context())
 			group, err := s.CreateGroup(r.Context(), groupID, request.Name, request.Currency, id("member"), account.ID, account.Name, request.MemberNames)
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusBadRequest, err)
 				return
 			}
 			writeJSON(w, http.StatusCreated, group)
 		})
 	})
 
+	// shortcut: in-memory per-process caps; OCR and the VLM are CPU-heavy, so scans are limited globally and per account.
+	scanSlots := make(chan struct{}, 2)
+	scanLimiter := auth.NewLimiter(20, time.Hour)
 	receiptScanner := &receipt.Extractor{OllamaURL: os.Getenv("OLLAMA_URL"), Model: os.Getenv("OLLAMA_MODEL")}
 	r.Route("/api/v1/groups/{groupID}", func(r chi.Router) {
 		r.Use(auth.RequireSession(s))
@@ -705,6 +766,7 @@ func run() error {
 		r.Post("/expenses", func(w http.ResponseWriter, r *http.Request) {
 			groupID := chi.URLParam(r, "groupID")
 			var request createExpenseRequest
+			r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 				return
@@ -727,7 +789,7 @@ func run() error {
 				request.SplitMethod, request.ExactShares, request.Percentages, request.Items,
 			)
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusBadRequest, err)
 				return
 			}
 			writeJSON(w, http.StatusCreated, expense)
@@ -756,7 +818,7 @@ func run() error {
 				request.SplitMethod, request.ExactShares, request.Percentages, request.Items,
 			)
 			if err != nil {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusConflict, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, expense)
@@ -764,7 +826,8 @@ func run() error {
 		r.Get("/expenses", func(w http.ResponseWriter, r *http.Request) {
 			expenses, err := s.ListExpenses(r.Context(), chi.URLParam(r, "groupID"))
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				slog.Error("could not load expenses", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load expenses"})
 				return
 			}
 			writeJSON(w, http.StatusOK, expenses)
@@ -772,7 +835,8 @@ func run() error {
 		r.Get("/balances", func(w http.ResponseWriter, r *http.Request) {
 			balances, err := s.Balances(r.Context(), chi.URLParam(r, "groupID"))
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				slog.Error("could not load balances", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load balances"})
 				return
 			}
 			writeJSON(w, http.StatusOK, balances)
@@ -780,7 +844,8 @@ func run() error {
 		r.Get("/reimbursements", func(w http.ResponseWriter, r *http.Request) {
 			balances, err := s.Balances(r.Context(), chi.URLParam(r, "groupID"))
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				slog.Error("could not load balances", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load balances"})
 				return
 			}
 			plan := domain.ReimbursementPlan(balances)
@@ -788,6 +853,7 @@ func run() error {
 		})
 		r.Post("/settlements", func(w http.ResponseWriter, r *http.Request) {
 			var request createSettlementRequest
+			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 				return
@@ -803,7 +869,7 @@ func run() error {
 				request.FromMemberID, request.ToMemberID, request.MinorUnits,
 			)
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusBadRequest, err)
 				return
 			}
 			writeJSON(w, http.StatusCreated, map[string]string{"status": "recorded"})
@@ -836,7 +902,7 @@ func run() error {
 				return
 			}
 			if err := s.CreateInvite(r.Context(), chi.URLParam(r, "groupID"), memberID, tokenHash, email, request.PlaceholderMember, time.Now().Add(7*24*time.Hour)); err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusBadRequest, err)
 				return
 			}
 			baseURL := strings.TrimRight(os.Getenv("APP_BASE_URL"), "/")
@@ -846,6 +912,19 @@ func run() error {
 			writeJSON(w, http.StatusCreated, map[string]string{"inviteUrl": baseURL + "/invite/" + url.PathEscape(token)})
 		})
 		r.Post("/receipt-drafts", func(w http.ResponseWriter, r *http.Request) {
+			scanner, _ := auth.CurrentAccount(r.Context())
+			if scanLimiter.Blocked(scanner.ID) {
+				writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "Too many receipt scans. Try again later."})
+				return
+			}
+			scanLimiter.Fail(scanner.ID)
+			select {
+			case scanSlots <- struct{}{}:
+				defer func() { <-scanSlots }()
+			default:
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "The receipt scanner is busy. Try again in a minute."})
+				return
+			}
 			r.Body = http.MaxBytesReader(w, r.Body, 8<<20+1)
 			file, header, err := r.FormFile("receipt")
 			if err != nil {
@@ -928,7 +1007,7 @@ func run() error {
 		})
 		r.Post("/receipt-drafts/{draftID}/used", func(w http.ResponseWriter, r *http.Request) {
 			if err := s.MarkReceiptDraftUsed(r.Context(), chi.URLParam(r, "groupID"), chi.URLParam(r, "draftID")); err != nil {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+				storeFailure(w, http.StatusConflict, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]string{"status": "used"})
@@ -936,7 +1015,8 @@ func run() error {
 		r.Get("/settlements", func(w http.ResponseWriter, r *http.Request) {
 			settlements, err := s.ListSettlements(r.Context(), chi.URLParam(r, "groupID"))
 			if err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				slog.Error("could not load settlements", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not load settlements"})
 				return
 			}
 			writeJSON(w, http.StatusOK, settlements)
