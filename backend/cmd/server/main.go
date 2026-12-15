@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -65,6 +67,22 @@ type verifyMagicLinkRequest struct {
 	Token string `json:"token"`
 }
 
+type signupRequest struct {
+	Name     string `json:"name"`
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+type loginRequest struct {
+	Email    string `json:"email"`
+	Password string `json:"password"`
+}
+
+type setPasswordRequest struct {
+	CurrentPassword string `json:"currentPassword"`
+	NewPassword     string `json:"newPassword"`
+}
+
 type createInviteRequest struct {
 	Email             string `json:"email"`
 	PlaceholderMember string `json:"placeholderMemberId"`
@@ -82,6 +100,28 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+const (
+	invalidLogin    = "Invalid email or password."
+	tooManyAttempts = "Too many attempts. Try again later."
+)
+
+const sessionLifetime = 7 * 24 * time.Hour
+
+func setSessionCookie(w http.ResponseWriter, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{
+		Name: auth.SessionCookie, Value: value, Path: "/", HttpOnly: true,
+		Secure: os.Getenv("APP_ENV") != "development", SameSite: http.SameSiteLaxMode,
+		MaxAge: maxAge,
+	})
+}
+
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
 }
 
 func main() {
@@ -108,6 +148,9 @@ func run() error {
 	if err := migrate.Run(ctx, s.Pool, "migrations"); err != nil {
 		return fmt.Errorf("apply database migrations: %w", err)
 	}
+
+	// shortcut: in-memory, resets on restart and not shared across instances; move to Postgres if scaling out.
+	loginLimiter := auth.NewLimiter(5, 15*time.Minute)
 
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
@@ -207,17 +250,101 @@ func run() error {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create session"})
 			return
 		}
-		_, err = s.ConsumeMagicLink(r.Context(), auth.HashToken(request.Token), sessionHash, time.Now().Add(7*24*time.Hour))
+		_, credentialsReset, err := s.ConsumeMagicLink(r.Context(), auth.HashToken(request.Token), sessionHash, time.Now().Add(sessionLifetime))
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired sign-in link"})
 			return
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name: auth.SessionCookie, Value: session, Path: "/", HttpOnly: true,
-			Secure: os.Getenv("APP_ENV") != "development", SameSite: http.SameSiteLaxMode,
-			MaxAge: 7 * 24 * 60 * 60,
-		})
-		writeJSON(w, http.StatusOK, map[string]string{"status": "authenticated"})
+		setSessionCookie(w, session, int(sessionLifetime.Seconds()))
+		writeJSON(w, http.StatusOK, map[string]any{"status": "authenticated", "credentialsReset": credentialsReset})
+	})
+	r.Post("/api/v1/auth/signup", func(w http.ResponseWriter, r *http.Request) {
+		var request signupRequest
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		email, err := auth.NormalizeEmail(request.Email)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		name := strings.TrimSpace(request.Name)
+		if name == "" || utf8.RuneCountInString(name) > 100 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "enter a name up to 100 characters"})
+			return
+		}
+		if err := auth.ValidatePassword(request.Password); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		passwordHash, err := auth.HashPassword(request.Password)
+		session, sessionHash, tokenErr := auth.NewToken()
+		if err != nil || tokenErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create account"})
+			return
+		}
+		account, err := s.CreateAccountWithPassword(r.Context(), id("account"), name, email, passwordHash, sessionHash, time.Now().Add(sessionLifetime))
+		if errors.Is(err, store.ErrEmailTaken) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "An account with this email already exists. Sign in instead."})
+			return
+		}
+		if err != nil {
+			slog.Error("could not create account", "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create account"})
+			return
+		}
+		setSessionCookie(w, session, int(sessionLifetime.Seconds()))
+		writeJSON(w, http.StatusCreated, account)
+	})
+	r.Post("/api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var request loginRequest
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+			return
+		}
+		email, err := auth.NormalizeEmail(request.Email)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": invalidLogin})
+			return
+		}
+		emailKey, ipKey := "email:"+email, "ip:"+clientIP(r)
+		if loginLimiter.Blocked(emailKey, ipKey) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": tooManyAttempts})
+			return
+		}
+		account, hash, err := s.AccountWithPasswordHash(r.Context(), email)
+		ok, rehash := false, false
+		if err == nil && hash != "" {
+			ok, rehash = auth.VerifyPassword(request.Password, hash)
+		} else {
+			auth.DummyVerify(request.Password)
+		}
+		if !ok {
+			loginLimiter.Fail(emailKey, ipKey)
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": invalidLogin})
+			return
+		}
+		loginLimiter.Reset(emailKey)
+		if rehash {
+			if newHash, err := auth.HashPassword(request.Password); err == nil {
+				if err := s.SetPassword(r.Context(), account.ID, newHash, ""); err != nil {
+					slog.Error("could not upgrade password hash", "error", err)
+				}
+			}
+		}
+		session, sessionHash, err := auth.NewToken()
+		if err == nil {
+			err = s.CreateSession(r.Context(), account.ID, sessionHash, time.Now().Add(sessionLifetime))
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not create session"})
+			return
+		}
+		setSessionCookie(w, session, int(sessionLifetime.Seconds()))
+		writeJSON(w, http.StatusOK, account)
 	})
 	r.Post("/api/v1/auth/logout", func(w http.ResponseWriter, r *http.Request) {
 		if cookie, err := r.Cookie(auth.SessionCookie); err == nil {
@@ -226,11 +353,7 @@ func run() error {
 				return
 			}
 		}
-		http.SetCookie(w, &http.Cookie{
-			Name: auth.SessionCookie, Value: "", Path: "/", HttpOnly: true,
-			Secure: os.Getenv("APP_ENV") != "development", SameSite: http.SameSiteLaxMode,
-			MaxAge: -1,
-		})
+		setSessionCookie(w, "", -1)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "signed_out"})
 	})
 
@@ -243,6 +366,49 @@ func run() error {
 				return
 			}
 			writeJSON(w, http.StatusOK, account)
+		})
+		r.Put("/api/v1/auth/password", func(w http.ResponseWriter, r *http.Request) {
+			var request setPasswordRequest
+			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
+				return
+			}
+			account, _ := auth.CurrentAccount(r.Context())
+			if err := auth.ValidatePassword(request.NewPassword); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			current, err := s.PasswordHash(r.Context(), account.ID)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not change password"})
+				return
+			}
+			if current != "" {
+				emailKey, ipKey := "email:"+account.Email, "ip:"+clientIP(r)
+				if loginLimiter.Blocked(emailKey, ipKey) {
+					writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": tooManyAttempts})
+					return
+				}
+				if ok, _ := auth.VerifyPassword(request.CurrentPassword, current); !ok {
+					loginLimiter.Fail(emailKey, ipKey)
+					writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Current password is incorrect."})
+					return
+				}
+				loginLimiter.Reset(emailKey)
+			}
+			newHash, err := auth.HashPassword(request.NewPassword)
+			if err != nil {
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not change password"})
+				return
+			}
+			cookie, _ := r.Cookie(auth.SessionCookie)
+			if err := s.SetPassword(r.Context(), account.ID, newHash, auth.HashToken(cookie.Value)); err != nil {
+				slog.Error("could not change password", "error", err)
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not change password"})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{"status": "password_set"})
 		})
 		r.Post("/api/v1/invites/{token}/accept", func(w http.ResponseWriter, r *http.Request) {
 			account, _ := auth.CurrentAccount(r.Context())

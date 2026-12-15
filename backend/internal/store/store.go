@@ -34,9 +34,19 @@ type Member struct {
 }
 
 type Account struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Email string `json:"email"`
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Email         string `json:"email"`
+	EmailVerified bool   `json:"emailVerified"`
+	HasPassword   bool   `json:"hasPassword"`
+}
+
+var ErrEmailTaken = errors.New("an account with this email already exists")
+
+const accountColumns = `id,name,email,email_verified_at IS NOT NULL,password_hash IS NOT NULL`
+
+func (a *Account) scanDest() []any {
+	return []any{&a.ID, &a.Name, &a.Email, &a.EmailVerified, &a.HasPassword}
 }
 
 type Group struct {
@@ -382,6 +392,9 @@ func (s *Store) AcceptInvite(ctx context.Context, tokenHash string, account Acco
 	}
 	if invitedEmail != "" && !strings.EqualFold(invitedEmail, account.Email) {
 		return Group{}, fmt.Errorf("this invitation was sent to a different email address")
+	}
+	if invitedEmail != "" && !account.EmailVerified {
+		return Group{}, fmt.Errorf("verify your email with a sign-in link to accept this invitation")
 	}
 
 	var closed bool
@@ -1009,8 +1022,8 @@ func (s *Store) RequestMagicLink(ctx context.Context, email, tokenHash string, e
 		return Account{}, err
 	}
 	if err := tx.QueryRow(ctx, `
-		SELECT id,name,email FROM accounts WHERE LOWER(email)=LOWER($1)
-	`, email).Scan(&account.ID, &account.Name, &account.Email); err != nil {
+		SELECT `+accountColumns+` FROM accounts WHERE LOWER(email)=LOWER($1)
+	`, email).Scan(account.scanDest()...); err != nil {
 		return Account{}, err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -1024,14 +1037,16 @@ func (s *Store) RequestMagicLink(ctx context.Context, email, tokenHash string, e
 	return account, nil
 }
 
-func (s *Store) ConsumeMagicLink(ctx context.Context, tokenHash, sessionHash string, expiresAt time.Time) (Account, error) {
+// ConsumeMagicLink proves the email and starts a session. If the account was
+// unverified, earlier sign-in methods (set by someone who never proved the
+// email) are removed and all existing sessions revoked first.
+func (s *Store) ConsumeMagicLink(ctx context.Context, tokenHash, sessionHash string, expiresAt time.Time) (account Account, credentialsReset bool, err error) {
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
-		return Account{}, err
+		return Account{}, false, err
 	}
 	defer tx.Rollback(ctx)
 
-	var account Account
 	err = tx.QueryRow(ctx, `
 		UPDATE magic_link_tokens
 		SET consumed_at=NOW()
@@ -1039,32 +1054,118 @@ func (s *Store) ConsumeMagicLink(ctx context.Context, tokenHash, sessionHash str
 		RETURNING account_id
 	`, tokenHash).Scan(&account.ID)
 	if err != nil {
-		return Account{}, err
+		return Account{}, false, err
 	}
+	var wasVerified bool
 	if err := tx.QueryRow(ctx, `
-		SELECT id,name,email FROM accounts WHERE id=$1
-	`, account.ID).Scan(&account.ID, &account.Name, &account.Email); err != nil {
-		return Account{}, err
+		SELECT email_verified_at IS NOT NULL, password_hash IS NOT NULL
+		FROM accounts WHERE id=$1 FOR UPDATE
+	`, account.ID).Scan(&wasVerified, &credentialsReset); err != nil {
+		return Account{}, false, err
+	}
+	if !wasVerified {
+		if _, err := tx.Exec(ctx, `UPDATE accounts SET email_verified_at=NOW(), password_hash=NULL WHERE id=$1`, account.ID); err != nil {
+			return Account{}, false, err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE sessions SET revoked_at=NOW() WHERE account_id=$1 AND revoked_at IS NULL`, account.ID); err != nil {
+			return Account{}, false, err
+		}
+	}
+	credentialsReset = credentialsReset && !wasVerified
+	if err := tx.QueryRow(ctx, `SELECT `+accountColumns+` FROM accounts WHERE id=$1`, account.ID).Scan(account.scanDest()...); err != nil {
+		return Account{}, false, err
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO sessions(token_hash,account_id,expires_at) VALUES($1,$2,$3)
 	`, sessionHash, account.ID, expiresAt); err != nil {
-		return Account{}, err
+		return Account{}, false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return Account{}, err
+		return Account{}, false, err
 	}
-	return account, nil
+	return account, credentialsReset, nil
 }
 
 func (s *Store) AccountForSession(ctx context.Context, tokenHash string) (Account, error) {
 	var account Account
 	err := s.Pool.QueryRow(ctx, `
-		SELECT a.id,a.name,a.email
+		SELECT a.id,a.name,a.email,a.email_verified_at IS NOT NULL,a.password_hash IS NOT NULL
 		FROM sessions s JOIN accounts a ON a.id=s.account_id
 		WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>NOW()
-	`, tokenHash).Scan(&account.ID, &account.Name, &account.Email)
+	`, tokenHash).Scan(account.scanDest()...)
 	return account, err
+}
+
+// CreateAccountWithPassword creates an unverified account and its first session.
+func (s *Store) CreateAccountWithPassword(ctx context.Context, id, name, email, passwordHash, sessionHash string, sessionExpires time.Time) (Account, error) {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return Account{}, err
+	}
+	defer tx.Rollback(ctx)
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO accounts(id,name,email,password_hash) VALUES($1,$2,$3,$4)
+		ON CONFLICT DO NOTHING
+	`, id, name, email, passwordHash)
+	if err != nil {
+		return Account{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return Account{}, ErrEmailTaken
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO sessions(token_hash,account_id,expires_at) VALUES($1,$2,$3)`, sessionHash, id, sessionExpires); err != nil {
+		return Account{}, err
+	}
+	account := Account{ID: id, Name: name, Email: email, HasPassword: true}
+	return account, tx.Commit(ctx)
+}
+
+// AccountWithPasswordHash looks an account up by normalized email for login.
+func (s *Store) AccountWithPasswordHash(ctx context.Context, email string) (Account, string, error) {
+	var account Account
+	var hash *string
+	err := s.Pool.QueryRow(ctx, `
+		SELECT `+accountColumns+`,password_hash FROM accounts WHERE LOWER(email)=LOWER($1)
+	`, email).Scan(append(account.scanDest(), &hash)...)
+	if hash == nil {
+		return account, "", err
+	}
+	return account, *hash, err
+}
+
+func (s *Store) PasswordHash(ctx context.Context, accountID string) (string, error) {
+	var hash *string
+	err := s.Pool.QueryRow(ctx, `SELECT password_hash FROM accounts WHERE id=$1`, accountID).Scan(&hash)
+	if hash == nil {
+		return "", err
+	}
+	return *hash, err
+}
+
+func (s *Store) CreateSession(ctx context.Context, accountID, tokenHash string, expiresAt time.Time) error {
+	_, err := s.Pool.Exec(ctx, `INSERT INTO sessions(token_hash,account_id,expires_at) VALUES($1,$2,$3)`, tokenHash, accountID, expiresAt)
+	return err
+}
+
+// SetPassword stores a new hash. With keepSessionHash set, every other session is revoked.
+func (s *Store) SetPassword(ctx context.Context, accountID, passwordHash, keepSessionHash string) error {
+	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `UPDATE accounts SET password_hash=$2 WHERE id=$1`, accountID, passwordHash); err != nil {
+		return err
+	}
+	if keepSessionHash != "" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE sessions SET revoked_at=NOW()
+			WHERE account_id=$1 AND token_hash<>$2 AND revoked_at IS NULL
+		`, accountID, keepSessionHash); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Store) RevokeSession(ctx context.Context, tokenHash string) error {
@@ -1078,8 +1179,8 @@ func (s *Store) RevokeSession(ctx context.Context, tokenHash string) error {
 func (s *Store) GetAccount(ctx context.Context, memberID string) (Account, error) {
 	var account Account
 	err := s.Pool.QueryRow(ctx, `
-		SELECT id,name,email FROM accounts WHERE id=$1
-	`, memberID).Scan(&account.ID, &account.Name, &account.Email)
+		SELECT `+accountColumns+` FROM accounts WHERE id=$1
+	`, memberID).Scan(account.scanDest()...)
 	return account, err
 }
 
